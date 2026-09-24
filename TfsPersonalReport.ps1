@@ -93,6 +93,7 @@ param(
     [hashtable[]]$Developers,
     [object[]]$Teams,
     [switch]$ShowMembers,
+    [string]$Note,
     [switch]$Compare,
     [double]$FteHours = 40,
     [string]$ApiVersion = '5.0',
@@ -899,7 +900,7 @@ function New-TeamMetrics {
         if ($WithMemberMetrics) {
             $mm = Get-DevMetrics -Name $md.Name -WorkItems @($md.WorkItems) -Changesets @($md.Changesets) -MonthList $MonthList -DoneStates $DoneStates
         }
-        [pscustomobject]@{ Name = $md.Name; Hours = [double]$md.Hours; Metrics = $mm }
+        [pscustomobject]@{ Name = $md.Name; Hours = [double]$md.Hours; Role = [string]$md.Role; Metrics = $mm }
     })
     $personTxt = if ($count -eq 1) { '1 Person' } else { "$count Personen" }
     $m | Add-Member Hours $hours -Force
@@ -920,18 +921,28 @@ function Build-TeamMembersSection {
     #>
     param($Team)
     $mitWerten = @($Team.Members | Where-Object { $_.Metrics }).Count -gt 0
+    # Rollenspalte nur, wenn mindestens ein Mitglied eine Rolle mitbringt
+    $mitRolle = @($Team.Members | Where-Object { $_.Role }).Count -gt 0
+    $rolleKopf = if ($mitRolle) { '<th>Rolle</th>' } else { '' }
+    $rolleZelle = { param($p) if ($mitRolle) { "<td>$(Esc $p.Role)</td>" } else { '' } }
     if ($mitWerten) {
-        $kopf = "<tr><th>Mitglied</th><th class='num'>h/Woche</th><th class='num'>Aufgaben erledigt</th><th class='num'>Geplant</th><th class='num'>Sch&#228;tzgenauigkeit</th></tr>"
+        $kopf = "<tr><th>Mitglied</th>$rolleKopf<th class='num'>h/Woche</th><th class='num'>Aufgaben erledigt</th><th class='num'>Geplant</th><th class='num'>Sch&#228;tzgenauigkeit</th></tr>"
         $zeilen = ($Team.Members | ForEach-Object {
             $mm = $_.Metrics
-            "<tr><td>$(Esc $_.Name)</td><td class='num'>$(fmt $_.Hours 0)</td><td class='num'>$($mm.DoneCount)</td><td class='num'>$(fmt $mm.Planned 0) h</td><td class='num'>$(fmt $mm.Accuracy 0) %</td></tr>"
+            "<tr><td>$(Esc $_.Name)</td>$(& $rolleZelle $_)<td class='num'>$(fmt $_.Hours 0)</td><td class='num'>$($mm.DoneCount)</td><td class='num'>$(fmt $mm.Planned 0) h</td><td class='num'>$(fmt $mm.Accuracy 0) %</td></tr>"
         }) -join "`n"
         $hinweis = 'Leistungswerte je Person, weil -ShowMembers gesetzt ist. Aufgaben und Plan-Stunden addieren sich zu den Teamwerten; die Genauigkeit des Teams ist die Quote der Summen, nicht der Mittelwert.'
     } else {
-        $kopf = "<tr><th>Mitglied</th><th class='num'>h/Woche</th></tr>"
-        $zeilen = ($Team.Members | ForEach-Object { "<tr><td>$(Esc $_.Name)</td><td class='num'>$(fmt $_.Hours 0)</td></tr>" }) -join "`n"
+        $kopf = "<tr><th>Mitglied</th>$rolleKopf<th class='num'>h/Woche</th></tr>"
+        $zeilen = ($Team.Members | ForEach-Object { "<tr><td>$(Esc $_.Name)</td>$(& $rolleZelle $_)<td class='num'>$(fmt $_.Hours 0)</td></tr>" }) -join "`n"
         $hinweis = 'Nur die Zusammensetzung &ndash; Leistungswerte je Person zeigt der Bericht erst mit -ShowMembers.'
     }
+    # Teammitglieder, die bewusst nicht zur Kapazitaet zaehlen (z.B. Consultants, Product Owner):
+    # weder ihre Stunden noch ihre Aufgaben gehen in die Teamwerte ein.
+    $nicht = @($Team.NotCounted | Where-Object { $_ })
+    $nichtTxt = if ($nicht.Count -gt 0) {
+        "<p class='desc' style='margin-top:10px'><b>Nicht in der Kapazit&#228;t:</b> $((($nicht | ForEach-Object { Esc $_ }) -join ', ')). Weder ihre Stunden noch ihre Aufgaben gehen in die Teamwerte ein.</p>"
+    } else { '' }
     return @"
   <section class="card">
     <h2>Zusammensetzung &ndash; $(Esc $Team.Name)</h2>
@@ -940,6 +951,7 @@ function Build-TeamMembersSection {
       <thead>$kopf</thead>
       <tbody>$zeilen</tbody>
     </table>
+    $nichtTxt
   </section>
 "@
 }
@@ -1223,12 +1235,20 @@ if ($wantCompare) {
             }
             $members = @()
             if ($Demo) {
-                $anz = if ($t -isnot [string] -and $t.Members) { @($t.Members).Count } else { 2 + ($teamNr % 3) }
+                # Vorgegebene Mitglieder (Name, Rolle, Stunden) uebernehmen, sonst erfinden -
+                # so laesst sich die Darstellung einer echten Teamliste ohne TFS pruefen.
+                $vorgabe = if ($t -isnot [string] -and $t.Members) { @($t.Members) } else { @() }
+                $anz = if ($vorgabe.Count) { $vorgabe.Count } else { 2 + ($teamNr % 3) }
                 for ($k = 1; $k -le $anz; $k++) {
                     $seed   = 1000 * $teamNr + 17 * $k
                     $offset = 100000 * $teamNr + 10000 * $k
+                    $v = if ($vorgabe.Count) { $vorgabe[$k - 1] } else { $null }
+                    $stdErfunden = @(40, 40, 30, 25, 40)[($teamNr + $k) % 5]
                     $members += @{
-                        Name = "$tName $k"; Hours = @(40, 40, 30, 25, 40)[($teamNr + $k) % 5]; Account = "demo$teamNr$k"
+                        Name  = if ($v -and $v.Name) { [string]$v.Name } else { "$tName $k" }
+                        Hours = if ($v) { Get-MemberHours $v $stdErfunden } else { $stdErfunden }
+                        Role  = if ($v) { [string]$v.Role } else { '' }
+                        Account = "demo$teamNr$k"
                         WorkItems  = New-DemoWorkItems  -Months $Months -Seed $seed       -IdOffset $offset
                         Changesets = New-DemoChangesets -Months $Months -Seed ($seed + 5) -IdOffset $offset
                     }
@@ -1249,7 +1269,7 @@ if ($wantCompare) {
                     $wi = Get-WorkItemData -Base $base -Proj $Project -Days $days -ApiVer $ApiVersion -AssignedTo $as
                     try { $csx = Get-ChangesetData -Base $base -Author $tf -From $periodFrom -To $periodTo -ApiVer $ApiVersion -WithFiles:$IncludeChangesetFiles }
                     catch { Write-Warning "Changesets fuer $nm nicht ladbar ($($_.Exception.Message))."; $csx = @() }
-                    $members += @{ Name = $nm; Hours = $hrs; Account = (Get-MemberAccount $d); WorkItems = $wi; Changesets = $csx }
+                    $members += @{ Name = $nm; Hours = $hrs; Role = [string]$d.Role; Account = (Get-MemberAccount $d); WorkItems = $wi; Changesets = $csx }
                 }
             }
             # Wer in zwei Teams steht, dessen Arbeit zaehlt in beiden - das muss man wissen.
@@ -1269,7 +1289,11 @@ if ($wantCompare) {
                 $konten = @($members | ForEach-Object { $_.Account } | Where-Object { $_ })
                 Add-HandoverInfo -Items $alleWi -Ownership (Get-ItemOwnership -Base $base -ApiVer $ApiVersion -Ids $estIds) -TeamAccounts $konten
             }
-            $cmp += New-TeamMetrics -Name $tName -MemberData $members -MonthList $monthList -DoneStates $doneStates -FteHours $FteHours -WithMemberMetrics:$ShowMembers
+            $tm = New-TeamMetrics -Name $tName -MemberData $members -MonthList $monthList -DoneStates $doneStates -FteHours $FteHours -WithMemberMetrics:$ShowMembers
+            # Wer zum Team gehoert, aber bewusst nicht zur Kapazitaet zaehlt - im Bericht offenlegen.
+            $nichtGezaehlt = if ($t -isnot [string] -and $t.NotCounted) { @($t.NotCounted | ForEach-Object { [string]$_ }) } else { @() }
+            $tm | Add-Member NotCounted $nichtGezaehlt -Force
+            $cmp += $tm
         }
         if ($cmp.Count -eq 0) { throw "Alle Teams sind ausgelassen (Skip) - es bleibt nichts zu vergleichen." }
         $projLabel = if ($Demo) { 'Demo-Teamvergleich' } elseif ($Project) { $Project } else { 'Alle Projekte (Collection)' }
@@ -1326,6 +1350,8 @@ if ($wantCompare) {
         }) -join ''
         $skipNote = "<div class='note'><b>Nicht im Vergleich:</b><ul style='margin:6px 0 0 18px;padding:0'>$punkte</ul></div>"
     }
+    # Freier Hinweis zur Methodik dieses Laufs (-Note), etwa welche Rollen zur Kapazitaet zaehlen.
+    $freiNote = if ($Note) { "<div class='note'><b>Hinweis:</b> $(Esc $Note)</div>" } else { '' }
     $html = @"
 <!DOCTYPE html>
 <html lang="de">
@@ -1339,6 +1365,7 @@ if ($wantCompare) {
     <div class="meta">$namenTxt &nbsp;|&nbsp; Projekt: <b>$($projLabel)</b> &nbsp;|&nbsp; Zeitraum: <b>$periodTxt</b> ($Months Monate) &nbsp;|&nbsp; erstellt am $genDate</div>
   </header>
   $demoNote
+  $freiNote
   $skipNote
   $bodyInner
   <footer>Erstellt mit TfsPersonalReport.ps1 &middot; $genDate &middot; Tipp: Im Browser mit Strg+P als PDF speichern.</footer>

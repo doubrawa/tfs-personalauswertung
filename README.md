@@ -139,6 +139,22 @@ als hätte es nichts getan:
 @{ Name='Logistik'; Skip='Führt seine Arbeitszeit nicht in TFS-Aufgaben.'; Members=@( ... ) }
 ```
 
+**Rollen offenlegen:** Ein Mitglied kann `Role='Softwareentwickler'` mitbringen; die
+Zusammensetzung zeigt dann eine Rollenspalte. Wer zum Team gehört, aber bewusst nicht
+verglichen wird (etwa Consultants oder Product Owner, die kaum in Aufgaben buchen), steht
+in `NotCounted` und erscheint im Bericht unter „Nicht in der Kapazität" – so sieht der
+Leser, dass das Team größer ist als die gezählte Gruppe. `-Note '<Text>'` setzt einen
+Hinweis zur Methodik oben in den Bericht.
+
+```powershell
+@{ Name='Team A'; NotCounted=@('Max Muster (Consultant)');
+   Members=@( @{ Name='...'; AssignedTo='...'; Tfvc='DOMAIN\user'; Hours=40; Role='Softwareentwickler' } ) }
+```
+
+Die Kapazität sollte sich nach der **Aufgabe einer Person** richten, nicht nach ihrem
+Buchungsverhalten. Wer „nur zählt, wer bucht", nimmt schwache Werte aus dem Nenner und
+lässt jedes Team effizient aussehen.
+
 ## Parameter (Auswahl)
 
 | Parameter | Bedeutung | Standard |
