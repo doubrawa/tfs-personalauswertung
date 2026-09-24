@@ -663,6 +663,60 @@ function New-BarChart {
     return $sb.ToString()
 }
 
+# Liniendiagramm fuer beliebig viele Reihen - eine farbige Linie je Entwickler bzw. Team.
+# Bei vielen Reihen und Monaten liest sich der Verlauf so besser als in gruppierten Balken
+# (sechs Teams mal zwoelf Monate waeren 72 Balken). Ohne Flaechenfuellung, weil sich
+# ueberlappende Flaechen gegenseitig verdecken.
+function New-MultiLineChart {
+    param([string[]]$Labels, [hashtable[]]$Series, [string]$Unit = '')
+    if (-not $Labels -or $Labels.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
+    $reihen = @($Series | Where-Object { $_ })
+    if ($reihen.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
+    $w = 860; $h = 300; $padL = 48; $padR = 16; $padT = 14; $padB = 46
+    $plotW = $w - $padL - $padR; $plotH = $h - $padT - $padB
+    $alle = @($reihen | ForEach-Object { $_.Values })
+    $max = Get-NiceMax (($alle | Measure-Object -Maximum).Maximum)
+    # Nachkommastelle, sobald der Gitterabstand keine ganze Zahl ist (Hoechstwert 10 -> Linien bei
+    # 2,5 und 7,5; Hoechstwert 50 -> 12,5 und 37,5). Sonst stuende "3" an der Linie fuer 2,5.
+    $gitter = $max / 4
+    $achsStellen = if ([math]::Abs($gitter - [math]::Round($gitter)) -gt 1e-9) { 1 } else { 0 }
+    $n = $Labels.Count
+    $step = if ($n -gt 1) { $plotW / ($n - 1) } else { 0 }
+    $xVon = { param($i) if ($n -gt 1) { $padL + $i * $step } else { $padL + $plotW / 2 } }
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.Append("<svg viewBox='0 0 $w $h' class='chart' preserveAspectRatio='xMidYMid meet'>")
+    for ($g = 0; $g -le 4; $g++) {
+        $yv = $max * $g / 4
+        $y = $padT + $plotH - ($plotH * $g / 4)
+        [void]$sb.Append("<line x1='$padL' y1='$y' x2='$($padL+$plotW)' y2='$y' class='grid'/>")
+        [void]$sb.Append("<text x='$($padL-6)' y='$($y+4)' class='axlbl' text-anchor='end'>$(fmt $yv $achsStellen)</text>")
+    }
+    for ($i = 0; $i -lt $n; $i++) {
+        [void]$sb.Append("<text x='$((& $xVon $i).ToString('0.#',$inv))' y='$($h-28)' class='axlbl' text-anchor='middle'>$($Labels[$i])</text>")
+    }
+    for ($j = 0; $j -lt $reihen.Count; $j++) {
+        $r = $reihen[$j]
+        $col = if ($r.Color) { $r.Color } else { Get-DevColor $j }
+        $pts = @(for ($i = 0; $i -lt $n; $i++) {
+            $v = [double]($r.Values[$i])
+            $y = $padT + $plotH - $(if ($max -gt 0) { $plotH * $v / $max } else { 0 })
+            "$((& $xVon $i).ToString('0.#',$inv)),$($y.ToString('0.#',$inv))"
+        })
+        [void]$sb.Append("<polyline points='$($pts -join ' ')' fill='none' stroke='$col' stroke-width='2.5' stroke-linejoin='round' stroke-linecap='round'/>")
+        for ($i = 0; $i -lt $n; $i++) {
+            $c = $pts[$i].Split(',')
+            [void]$sb.Append("<circle cx='$($c[0])' cy='$($c[1])' r='3.2' fill='$col'><title>$($Labels[$i]) $($r.Name): $(fmt ([double]$r.Values[$i]) 1) $Unit</title></circle>")
+        }
+    }
+    [void]$sb.Append("</svg>")
+    $legend = '<div class="legend">' + (($reihen | ForEach-Object -Begin { $k = 0 } -Process {
+        $c = if ($_.Color) { $_.Color } else { Get-DevColor $k }
+        $k++
+        "<span><i style='background:$c;width:18px;height:3px;border-radius:2px'></i>$($_.Name)</span>"
+    }) -join '') + '</div>'
+    return $sb.ToString() + $legend
+}
+
 function New-LineChart {
     param([string[]]$Labels, [double[]]$Values, [string]$Color = '#16a34a')
     if (-not $Labels -or $Labels.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
@@ -1106,9 +1160,11 @@ function Build-CompareBody {
                Values = @($cmp[$i].$Feld | ForEach-Object { $_ * $f }) }
         })
     }
-    $chartTasks = New-MultiBarChart -Labels $MonthList.Label -Series (& $reihe 'CountByMonth'  $true)  -Unit ''
-    $chartCs    = New-MultiBarChart -Labels $MonthList.Label -Series (& $reihe 'CsByMonth'     $true)  -Unit ''
-    $chartHours = New-MultiBarChart -Labels $MonthList.Label -Series (& $reihe 'ActualByMonth' $false) -Unit 'h'
+    # Eine Linie je Spalte: Bei mehreren Entwicklern oder Teams ueber zwoelf Monate zeigen Linien
+    # den Verlauf, gruppierte Balken wuerden zu einem Zaun aus Dutzenden schmaler Striche.
+    $chartTasks = New-MultiLineChart -Labels $MonthList.Label -Series (& $reihe 'CountByMonth'  $true)  -Unit 'Aufgaben'
+    $chartCs    = New-MultiLineChart -Labels $MonthList.Label -Series (& $reihe 'CsByMonth'     $true)  -Unit 'Changesets'
+    $chartHours = New-MultiLineChart -Labels $MonthList.Label -Series (& $reihe 'ActualByMonth' $false) -Unit 'h'
 
     # Untertitel je Spalte: Teams bringen ihn mit (Personen, Stunden, VZAe), Personen nur die Stunden.
     $untertitel = { param($m) if ($m.Subtitle) { $m.Subtitle } else { "$($m.Hours) h/Woche" } }
