@@ -21,13 +21,17 @@ if (-not (Test-Path $ConfigFile)) { throw "Konfiguration nicht gefunden: $Config
 $cfg = Get-Content $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
 
 $teams = @(foreach ($t in @($cfg.Teams)) {
-    if ($t.Skip) { @{ Name = [string]$t.Name; Skip = [string]$t.Skip }; continue }
+    # SprintPath auch bei ausgelassenen Teams: Arbeit in ihren Sprints zaehlt dann als "andere Teams"
+    if ($t.Skip) { @{ Name = [string]$t.Name; Skip = [string]$t.Skip; SprintPath = [string]$t.SprintPath }; continue }
     @{
         Name       = [string]$t.Name
         SprintPath = [string]$t.SprintPath
         NotCounted = @(@($t.NotCounted) | Where-Object { $_ } | ForEach-Object { [string]$_ })
         Members    = @(foreach ($m in @($t.Members)) {
-            @{ Name = [string]$m.Name; AssignedTo = [string]$m.Name; Tfvc = [string]$m.Konto; Hours = [double]$m.Hours; Role = [string]$m.Rolle }
+            $mitglied = @{ Name = [string]$m.Name; AssignedTo = [string]$m.Name; Tfvc = [string]$m.Konto; Role = [string]$m.Rolle }
+            # Nur uebergeben, was dasteht: [double]$null waere 0 h statt der Vollzeit-Vorgabe des Werkzeugs
+            if ($null -ne $m.Hours) { $mitglied.Hours = [double]$m.Hours }
+            $mitglied
         })
     }
 })
@@ -38,17 +42,22 @@ Write-Host ("{0} Teams im Vergleich, {1} Personen, {2} Teams ausgelassen" -f $im
 $out = Join-Path $PSScriptRoot ("Teamvergleich_{0}.html" -f (Get-Date).ToString('yyyy-MM-dd'))
 $params = @{
     CollectionUrl = [string]$cfg.CollectionUrl
-    ApiVersion    = [string]$cfg.ApiVersion
-    FteHours      = [double]$cfg.FteHours
-    Months        = [int]$cfg.Months
     Teams         = $teams
     Note          = [string]$cfg.Note
+    Findings      = @($cfg.Findings)
     Limitations   = @($cfg.Limitations)
-    # Historie fuer Wiedereroeffnungen und Sprint-Verlaesslichkeit; "WithHistory": false spart gut zwei Minuten
+    # Historie fuer Wiedereroeffnungen, Sprint-Verlaesslichkeit und umgesetzte User Storys/Fehler;
+    # "WithHistory": false spart rund zehn Minuten
+
     WithHistory   = if ($null -ne $cfg.WithHistory) { [bool]$cfg.WithHistory } else { $true }
     WorkDaysPerYear = if ($cfg.WorkDaysPerYear) { [double]$cfg.WorkDaysPerYear } else { 223 }
     OutFile       = $out
     ShowMembers   = [bool]$ShowMembers
     Open          = [bool]$Open
+}
+# Optionale Felder nur, wenn gesetzt - sonst gelten die Vorgaben des Werkzeugs (12 Monate, 40 h, api-version).
+# Ein fehlendes Feld als 0 oder leer weiterzureichen hiesse: leerer Bericht, lauter Nullen, HTTP 400.
+foreach ($feld in 'ApiVersion', 'FteHours', 'Months') {
+    if ($null -ne $cfg.$feld -and "$($cfg.$feld)" -ne '') { $params[$feld] = $cfg.$feld }
 }
 & (Join-Path $PSScriptRoot 'TfsPersonalReport.ps1') @params

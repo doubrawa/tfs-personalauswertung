@@ -1,8 +1,8 @@
 # TFS Personalauswertung
 
 Erzeugt aus einem **lokalen TFS / Azure DevOps Server** (mit TFVC) einen optisch
-aufbereiteten **HTML-Report** als Leistungsüberblick – ideal z. B. zur Vorbereitung
-auf ein Personalgespräch. Reines PowerShell, keine Installation, keine externen
+aufbereiteten **HTML-Report** als Leistungsüberblick – für eine eigene Standortbestimmung
+oder den Vergleich von Teams. Reines PowerShell, keine Installation, keine externen
 Abhängigkeiten; die Diagramme sind Inline-SVG (funktioniert offline, druckbar als PDF).
 
 Zusätzlich gibt es einen **Vergleichsmodus für Entwickler und Teams** mit fairer
@@ -77,7 +77,7 @@ wiederholt sich danach. Ein Probelauf ohne TFS-Zugang:
 ```
 
 Jede weitere Person kostet einen vollständigen Datenabruf – bei `-WithHandovers`
-zusätzlich einen Request je geschätzter Aufgabe. Bei mehr als vier Personen lohnt es
+zusätzlich einen Request je erledigter Aufgabe mit Plan und Ist (entfällt mit `-WithHistory`). Bei mehr als vier Personen lohnt es
 sich, den Zeitraum über `-Months` klein zu halten.
 
 ## Teams vergleichen
@@ -136,8 +136,11 @@ für ein Team, das seine Zeit nicht in TFS-Aufgaben führt – seine Kennzahlen 
 als hätte es nichts getan:
 
 ```powershell
-@{ Name='Logistik'; Skip='Führt seine Arbeitszeit nicht in TFS-Aufgaben.'; Members=@( ... ) }
+@{ Name='Logistik'; Skip='Führt seine Arbeitszeit nicht in TFS-Aufgaben.'; SprintPath='Teams\ROL_Logistik'; Members=@( ... ) }
 ```
+
+Ein `SprintPath` am ausgelassenen Team ist optional: Arbeit anderer Teams in seinen Sprints zählt
+dann in „Arbeit in eigenen Sprints" als *andere Teams* statt als *sonst*.
 
 **Rollen offenlegen:** Ein Mitglied kann `Role='Softwareentwickler'` mitbringen; die
 Zusammensetzung zeigt dann eine Rollenspalte. Wer zum Team gehört, aber bewusst nicht
@@ -146,11 +149,19 @@ in `NotCounted` und erscheint im Bericht unter „Nicht in der Kapazität" – s
 Leser, dass das Team größer ist als die gezählte Gruppe. `-Note '<Text>'` setzt einen
 Hinweis zur Methodik oben in den Bericht.
 
-**Grenzen der Auswertung:** `-Limitations` setzt direkt unter die Vergleichstabelle einen
-Abschnitt mit den Einschränkungen dieses Laufs – dort, wo der Leser die Zahlen gerade
-gelesen hat, nicht erst hinter den Detailtabellen. Erwartet Gruppen mit Titel und Punkten:
+**Erkenntnisse und Grenzen:** `-Findings` setzt direkt unter die Vergleichstabelle einen
+Abschnitt „Erkenntnisse aus den Daten", `-Limitations` darunter die Einschränkungen dieses Laufs –
+dort, wo der Leser die Zahlen gerade gelesen hat, nicht erst hinter den Detailtabellen. Beide
+erwarten Gruppen mit Titel und Punkten; bei `-Findings` wird ein reiner Text als hervorgehobene
+Kernaussage darübergesetzt. Die Inhalte hängen an den Zahlen eines Laufs und stehen deshalb in
+der Konfiguration, nicht im Skript:
 
 ```powershell
+-Findings @(
+  'Die Zahlen sagen mehr über die Arbeitsweise als über die Produktivität.',
+  @{ Titel='Trends';   Punkte=@('Team A plant verlässlicher als im Vorjahr.') },
+  @{ Titel='Probleme'; Punkte=@('Große Aufgaben laufen deutlich über.') }
+)
 -Limitations @(
   @{ Titel='Messgrundlage'; Punkte=@('Gezählt wird nur, was als gebuchte Aufgabe im TFS steht.') },
   @{ Titel='Kapazität';     Punkte=@('Wochenstunden sind angenommen, nicht aus der Personalverwaltung.') }
@@ -189,18 +200,23 @@ Zeile.
 | **Abdeckung der Arbeitszeit** | gebuchte Stunden erledigter Aufgaben ÷ Arbeitszeit im Zeitraum (Wochenstunden, `-WorkDaysPerYear` Arbeitstage, Standard 223) | Zeigt, wie viel der Arbeit die übrigen Kennzahlen überhaupt sehen. Gelb unter 25 %. |
 | **Planvolumen nach Aktivität** | Schätzsumme erledigter Aufgaben, aufgeteilt nach dem Feld *Aktivität* (Entwicklung, Test, Anforderungen/Bereitstellung, ohne Aktivität) | Ordnet die **Arbeit** ein statt der Person: Anforderungsarbeit steht nicht gegen Entwicklungsleistung. |
 | **Schätzgenauigkeit** | Ist ÷ Plan über **erledigte Aufgaben mit Plan und Ist** | Offene und ungebuchte Aufgaben drückten die Quote sonst nach unten. |
+| **… Aufgaben bis / über 8 h** | dieselbe Quote, getrennt nach Aufgabengröße | Laufen große Aufgaben stärker über, lohnt es, sie zu teilen. |
+| **Durchlaufzeit (Median)** | Tage von der Anlage bis zum Abschluss erledigter Aufgaben | Zeigt, wie ein Team Aufgaben nutzt (Sprintarbeit oder Sammelaufgabe), nicht wie schnell es arbeitet. |
 | **Sprint-Verlässlichkeit** | Anteil der Aufgaben, die am Ende des ersten Sprinttags im Sprint lagen und am Ende des letzten erledigt waren | Planbarkeit des Teams; alle Aufgaben im Sprint, gleich wer sie bearbeitet. |
 | **Im Sprint nachgeschoben** | Anteil der Aufgaben am Sprintende, die erst während des Sprints dazukamen | Wie stabil die Planung ist. |
 | **Arbeit in eigenen Sprints** | Anteil der gebuchten Stunden im Sprintbaum des eigenen Teams | Prüft die Zuordnung über die Personen (Teamwechsel, Aushilfe). |
 | **Sprintarbeit Nicht-Gezählter** | Anteil der Stunden in den Teamsprints, die Personen außerhalb der Kapazität gebucht haben | Macht sichtbar, was Product Owner, Consultants oder andere Teams beitragen. |
+| **Umgesetzte User Storys und Fehler** | im Zeitraum geschlossen, zugeordnet der Person mit der längsten Zeit im Zustand „Aktiv" – ohne QS (`-QaRolePattern`), weil die QS Vorgänge oft zuletzt hält; Typen über `-DeliveryTypes` | Lieferung unabhängig von gebuchten Stunden: zählt auch Arbeit direkt am Vorgang ohne Unteraufgaben. |
+| **QS-Abnahmen** | geschlossene User Storys und Fehler, an denen die QS des Teams beteiligt war, davon für andere Teams; ohne QS-Rolle (`-QaRolePattern`) ein Strich | Macht Abnahmearbeit sichtbar, die sonst in keiner Kennzahl steckt. |
 | **Wiedereröffnete Aufgaben** | erledigte Aufgaben, die im Zeitraum aus „erledigt" zurück in Arbeit gingen | Qualitätssignal – mit Vorbehalt, wenn Nacharbeit als neuer Fehler angelegt wird. |
 | **Offene Aufgaben, Medianalter** | heute offen und im Zeitraum bearbeitet; Alter seit Anlage | Wie lange Aufgaben offen mitlaufen. Unberührte Altbestände (etwa Hunderte offene Aufgaben aus einem Testprojekt von 2009) bleiben bewusst außen vor. |
 | **Datenpflege** | Anteil erledigter Aufgaben mit Buchung, mit Schätzung, mit Aktivität | Lücken drücken die Leistungswerte, ohne dass weniger gearbeitet wurde. Gelb unter 50 %. |
 
 Dazu zwei Abschnitte: **„Wofür die gebuchte Zeit verwendet wurde"** (Anteile der Aktivitäten
 je Team als gestapelter Balken) und **„Verlauf je Quartal"** (Planvolumen je Vollzeitstelle und
-Monat, Schätzgenauigkeit, Abdeckung, Sprint-Verlässlichkeit – angebrochene Quartale je Monat
-gerechnet und mit * markiert).
+Monat, Schätzgenauigkeit, Abdeckung, Sprint-Verlässlichkeit, Anteil gebuchter Aufgaben, Anteil
+Entwicklung an den Stunden – angebrochene Quartale je Monat gerechnet und mit * markiert, der
+laufende Monat fehlt, bis er vollständig ist).
 
 **Erledigt** heißt: im Zeitraum abgeschlossen. Die Abfrage läuft über das Änderungsdatum; eine
 vor Jahren geschlossene Aufgabe, die jemand nachträglich verschoben hat, zählt nicht mit.
@@ -209,8 +225,9 @@ Aufgaben im Zustand *Entfernt/Removed* sind weder erledigt noch offen.
 **Historie (`-WithHistory`):** Wiedereröffnungen und Sprintstände brauchen die
 Revisionshistorie. Das Skript holt sie in **einem Durchgang** über die Reporting-API
 (`_apis/wit/reporting/workitemrevisions`, rund 1000 Revisionen je Request, jede mit vollem
-Feldstand) statt einer Anfrage je Aufgabe – ohne `-Project` über die ganze Collection, Richtwert
-120.000 Revisionen in gut zwei Minuten. Den Sprint-Zeitplan liefert der Iterationsbaum des
+Feldstand) statt einer Anfrage je Aufgabe – ohne `-Project` über die ganze Collection. Richtwert:
+nur Aufgaben 120.000 Revisionen in gut zwei Minuten; mit den Lieferungstypen (`-DeliveryTypes`,
+Standard User Story und Fehler) rund 280.000 Revisionen in etwa zehn Minuten. Den Sprint-Zeitplan liefert der Iterationsbaum des
 Projekts (`classificationnodes/iterations`, Start- und Enddatum je Sprint).
 
 ## Parameter (Auswahl)
@@ -226,12 +243,15 @@ Projekts (`classificationnodes/iterations`, Start- und Enddatum je Sprint).
 | `-Developers` | Liste von Entwicklern (ab zwei) → Personenvergleich | – |
 | `-Teams` | Liste von Teams mit Mitgliedern → Teamvergleich (siehe unten) | – |
 | `-ShowMembers` | Teamvergleich: Leistungswerte je Mitglied zusätzlich ausweisen | aus |
+| `-Findings` / `-Limitations` | Abschnitte „Erkenntnisse aus den Daten" und „Grenzen der Auswertung" unter der Tabelle | – |
 | `-FteHours` | Vollzeit-Referenz für die Normierung | `40` |
 | `-ApiVersion` | REST-API-Version | `5.0` |
 | `-IncludeChangesetFiles` | zählt geänderte Dateien je Changeset (langsamer) | aus |
 | `-WithHandovers` | rechnet übernommene Aufgaben heraus (siehe unten, deutlich langsamer) | aus |
 | `-WithHistory` | Vergleich: Revisionshistorie für Wiedereröffnungen und Sprint-Verlässlichkeit | aus |
 | `-WorkDaysPerYear` | Arbeitstage je Jahr nach Urlaub und Feiertagen (Grundlage der Abdeckung) | `223` |
+| `-DeliveryTypes` | Vorgangsarten, die als Lieferung gezählt werden (mit `-WithHistory`) | `'User Story','Fehler'` |
+| `-QaRolePattern` | Rolle der Qualitätssicherung: gilt nicht als Umsetzer, zählt als QS-Abnahme | `'Qualit\|\bQS\b\|Tester'` |
 | `-BookedType` | Vorgangsart, auf die Zeit gebucht wird (siehe unten) | `Aufgabe` |
 | `-AllTypes` | schaltet den Typfilter ab – zählt alle Vorgangsarten | aus |
 | `-SkipCertCheck` | ignoriert Zertifikatsfehler (selbstsigniertes HTTPS) | aus |
@@ -270,7 +290,7 @@ dagegen die **Gesamtbuchung aller Beteiligten**. Wer eine angefangene Aufgabe ü
 erbt damit den Aufwand seines Vorgängers und sieht in der Schätzgenauigkeit schlechter
 aus, als er gearbeitet hat — wer abgibt, verliert seine Stunden ganz aus der Statistik.
 
-Mit `-WithHandovers` holt das Skript je geschätzter Aufgabe die Revisionshistorie
+Mit `-WithHandovers` holt das Skript je erledigter Aufgabe mit Plan und Ist die Revisionshistorie
 (`_apis/wit/workitems/{id}/updates`) und ordnet jede Stundenbuchung der Person zu, der
 die Aufgabe **zum Buchungszeitpunkt** zugewiesen war. Der Report zeigt die
 Schätzgenauigkeit dann zusätzlich nur über die allein bearbeiteten Aufgaben.
@@ -280,8 +300,10 @@ Ticketverteilung über ein zwischengeschaltetes Konto, hält dieses viele Aufgab
 darauf aber nie Stunden. Maßgeblich ist deshalb allein, ob jemand anderes *Stunden
 gebucht* hat.
 
-Kosten: ein API-Aufruf je geschätzter Aufgabe — rund **8 Minuten für 500 Aufgaben**.
-Deshalb optional.
+Kosten: ein API-Aufruf je solcher Aufgabe — rund **8 Minuten für 500 Aufgaben**.
+Deshalb optional. Zusammen mit `-WithHistory` entfallen diese Aufrufe: Dann stammen die
+Buchungen je Bearbeiter aus der schon geladenen Historie (Reporting-API, voller Feldstand je
+Revision). Buchungen vor deren Beginn gehören dort dem ersten bekannten Bearbeiter.
 
 Grenze: Sichtbar ist nur, was heute der ausgewerteten Person zugewiesen ist. Eigene
 Arbeit auf Aufgaben, die inzwischen bei jemand anderem liegen, taucht in keiner
