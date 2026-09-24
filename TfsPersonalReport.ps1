@@ -82,6 +82,13 @@
     Abdeckung (gebuchte Stunden im Verhaeltnis zur Arbeitszeit). Standard 223 =
     261 Wochentage - 10 Feiertage - 28 Urlaubstage. Krankheit ist nicht abgezogen.
 
+.PARAMETER GitProjects
+    Vergleichsmodus: Projekte, deren Git-Repositories mitgezaehlt werden (z.B. 'eEvolution Web').
+    Die Zeile "Git-Commits" zaehlt Commits ueber alle aktuellen Zweige nach Autordatum; aus TFVC
+    portierte Changesets (git-tfs) und Merges mit Git-Standardtext zaehlen nicht. Zuordnung ueber
+    den Kontonamen vor dem @ der E-Mail, ersatzweise ueber den Namen. Ohne Angabe keine Git-Zeile.
+    Kostet einen Aufruf je Zweig mit eigenen Commits (Richtwert: gut 200 Zweige in rund 2 Minuten).
+
 .PARAMETER SkipCertCheck
     Ignoriert Zertifikatsfehler (selbstsigniertes HTTPS im Firmennetz).
 
@@ -130,6 +137,7 @@ param(
     [double]$WorkDaysPerYear = 223,
     [string[]]$DeliveryTypes = @('User Story', 'Fehler'),
     [string]$QaRolePattern = 'Qualit|\bQS\b|Tester',
+    [string[]]$GitProjects = @(),
     [string]$BookedType = 'Aufgabe',
     [switch]$AllTypes,
     [switch]$SkipCertCheck,
@@ -367,7 +375,15 @@ function Invoke-Tfs {
     # charset, deshalb hier und nicht als Sonderfall. ConvertFrom-Json schafft auch Antworten ueber 5 MB.
     # Ohne Fortschrittsanzeige: Sie macht Invoke-WebRequest in PS 5.1 um ein Vielfaches langsamer.
     $ProgressPreference = 'SilentlyContinue'
-    $antwort = Invoke-WebRequest @params -UseBasicParsing
+    # Verbindungsabbrueche ohne HTTP-Antwort bis zu zweimal wiederholen: Bei Hunderten Aufrufen in Folge
+    # (Git-Zweige) verweigert der Server gelegentlich eine Verbindung. Alle Aufrufe hier lesen nur.
+    for ($versuch = 1; ; $versuch++) {
+        try { $antwort = Invoke-WebRequest @params -UseBasicParsing; break }
+        catch [System.Net.WebException] {
+            if ($_.Exception.Response -or $versuch -ge 3) { throw }
+            Start-Sleep -Seconds (3 * $versuch)
+        }
+    }
     $json = [System.Text.Encoding]::UTF8.GetString($antwort.RawContentStream.ToArray())
     if ([string]::IsNullOrWhiteSpace($json)) { return $null }
     return ($json | ConvertFrom-Json)
@@ -1005,6 +1021,102 @@ function Get-ChangesetData {
     }
     Write-Host "     $($list.Count) Changesets gefunden." -ForegroundColor DarkGray
     return $list
+}
+
+# ---------------------------------------------------------------------------
+# Daten laden: Git-Commits
+# ---------------------------------------------------------------------------
+
+function ConvertTo-GitAuthorKey {
+    <#  Vergleichsschluessel fuer Namen: Zusatz in Klammern weg ("Name (Firma)"), "Nachname, Vorname"
+        gedreht, Kleinschreibung, Unicode NFC, Leerraum vereinheitlicht.  #>
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+    $n = $Name -replace '\s*\([^)]*\)', ' '
+    if ($n -match '^\s*([^,]+),\s*(.+)$') { $n = "$($Matches[2]) $($Matches[1])" }
+    return (($n.Normalize([Text.NormalizationForm]::FormC).ToLowerInvariant() -split '\s+') | Where-Object { $_ }) -join ' '
+}
+
+function Get-GitCommits {
+    <#
+      Git-Commits der Repositories in -Projects, ueber alle aktuellen Zweige: der Standardzweig und je
+      weiterem Zweig die Commits, die nicht im Standardzweig sind (commitsbatch mit compareVersion).
+      Abgefragt werden nur Zweige mit eigenen Commits und einer Aenderung im Zeitraum (stats/branches),
+      nach Commit-Id entdoppelt. Ohne Zweig liefert die Commit-Liste alles, was der Server je gesehen
+      hat - auch geloeschte Zweige und Rebase-Kopien, rund das Dreifache.
+
+      Nicht gezaehlt:
+        * aus TFVC portierte Changesets (git-tfs): Ihr Text beginnt mit dem TFVC-Pfad "[$/...]", und sie
+          stecken schon in den Changesets. Die git-tfs-id am Textende taugt nicht - die Liste kuerzt Texte.
+        * Merges mit Git-Standardtext ("Merge branch ...", "Merge remote-tracking branch ..."). Die Liste
+          nennt keine Eltern; "Merged PR ..." bleibt drin, weil es meist ein Squash mit echtem Inhalt ist.
+      Der Zeitraum gilt fuer das Autordatum. Der Server filtert fromDate nach dem Commit-Datum - nach
+      einem Rebase liegt das Autordatum davor.
+      Fehler gehen an den Aufrufer: Ein halb geladenes Ergebnis saehe aus wie echte, niedrige Zahlen.
+    #>
+    param([string]$Base, [string[]]$Projects, [datetime]$From, [datetime]$To, [string]$ApiVer)
+    $vonTxt = $From.ToString('yyyy-MM-dd')
+    $gesehen = @{}
+    $ergebnis = New-Object System.Collections.Generic.List[object]
+    foreach ($proj in @($Projects | Where-Object { $_ })) {
+        Write-Host "  -> Git-Commits im Projekt '$proj' (alle Zweige)..." -ForegroundColor DarkGray
+        $repos = @((Invoke-Tfs -Url "$Base/$([uri]::EscapeDataString($proj))/_apis/git/repositories?api-version=$ApiVer").value)
+        foreach ($r in $repos) {
+            if (-not $r.defaultBranch) { continue }   # leeres Repository
+            $repoUrl  = "$Base/_apis/git/repositories/$($r.id)"
+            $standard = $r.defaultBranch -replace '^refs/heads/', ''
+            $roh = New-Object System.Collections.Generic.List[object]
+            # $top wirkt in api-version 3.0 nur ohne das Praefix "searchCriteria." - mit ihm bleibt es bei 100
+            $skip = 0
+            do {
+                $url = "$repoUrl/commits?searchCriteria.itemVersion.version=$([uri]::EscapeDataString($standard))&searchCriteria.itemVersion.versionType=branch&searchCriteria.fromDate=$vonTxt&`$top=1000&`$skip=$skip&api-version=$ApiVer"
+                $seite = @((Invoke-Tfs -Url $url).value)
+                foreach ($c in $seite) { $roh.Add($c) }
+                $skip += $seite.Count
+            } while ($seite.Count -eq 1000)
+            $zweige = @(@((Invoke-Tfs -Url "$repoUrl/stats/branches?api-version=$ApiVer").value) | Where-Object {
+                $_.aheadCount -gt 0 -and $_.commit.committer.date -and [datetime]$_.commit.committer.date -ge $From })
+            foreach ($z in $zweige) {
+                $skip = 0
+                do {
+                    $body = @{ itemVersion    = @{ version = $standard; versionType = 'branch' }
+                               compareVersion = @{ version = [string]$z.name; versionType = 'branch' }
+                               fromDate = $vonTxt; '$top' = 1000; '$skip' = $skip }
+                    $seite = @((Invoke-Tfs -Url "$repoUrl/commitsbatch?api-version=$ApiVer" -Method Post -Body $body).value)
+                    foreach ($c in $seite) { $roh.Add($c) }
+                    $skip += $seite.Count
+                } while ($seite.Count -eq 1000)
+            }
+            foreach ($c in $roh) {
+                if ($gesehen.ContainsKey($c.commitId)) { continue }
+                $gesehen[$c.commitId] = $true
+                $text = [string]$c.comment
+                if ($text -match '^\s*\[\$/' -or $text -match '^Merge (remote-tracking )?(branch|commit) ') { continue }
+                if (-not $c.author.date) { continue }
+                $datum = [datetime]$c.author.date
+                if ($datum -lt $From -or $datum -gt $To) { continue }
+                $ergebnis.Add([pscustomobject]@{
+                    Id     = [string]$c.commitId
+                    Login  = ((([string]$c.author.email) -split '@')[0] -split '\\')[-1].ToLowerInvariant()
+                    Author = ConvertTo-GitAuthorKey ([string]$c.author.name)
+                    Date   = $datum
+                })
+            }
+        }
+    }
+    Write-Host "     $($ergebnis.Count) Git-Commits im Zeitraum (ohne portierte TFVC-Changesets und Standard-Merges)." -ForegroundColor DarkGray
+    return $ergebnis.ToArray()
+}
+
+function Get-GitCommitCount {
+    <#
+      Git-Commits einer Person oder eines Teams: zugeordnet ueber den Kontonamen vor dem @ der E-Mail -
+      die Domain wechselt etwa nach einer Umfirmierung, der Kontoname bleibt -, ersatzweise ueber den Namen.
+    #>
+    param($Commits, [string[]]$Accounts, [string[]]$Names)
+    $logins = @{}; foreach ($a in @($Accounts)) { if ($a) { $logins[(Get-AccountName $a)] = $true } }
+    $namen  = @{}; foreach ($n in @($Names))    { $k = ConvertTo-GitAuthorKey $n; if ($k) { $namen[$k] = $true } }
+    return @($Commits | Where-Object { $logins.ContainsKey($_.Login) -or $namen.ContainsKey($_.Author) }).Count
 }
 
 # ---------------------------------------------------------------------------
@@ -1842,7 +1954,7 @@ function Build-LimitationsSection {
 }
 
 function Build-CompareBody {
-    param($Devs, $MonthList, $FteHours = 40, [string]$AfterTable = '', [double]$WorkDaysPerYear = 223)
+    param($Devs, $MonthList, $FteHours = 40, [string]$AfterTable = '', [double]$WorkDaysPerYear = 223, [string[]]$GitProjects = @())
     $cmp = @($Devs)
     # Teams erkennt man an MemberCount (siehe New-TeamMetrics); alles andere ist eine Person.
     $teamModus = @($cmp | Where-Object { $null -ne $_.PSObject.Properties['MemberCount'] }).Count -eq $cmp.Count
@@ -1890,6 +2002,7 @@ function Build-CompareBody {
         sel = { param($m) if ($m.Delivery) { $m.Delivery.QaAcceptances } }
         sub = { param($m) if ($m.Delivery.QaAcceptances -gt 0) { "davon f&uuml;r andere Teams $($m.Delivery.QaForOthers)" } } })
     $zeilen.Add(@{ label = 'Changesets';            sel = { param($m) $m.CsTotal };      t = 'int'; norm = $true; better = 'high' })
+    $zeilen.Add(@{ label = 'Git-Commits';           sel = { param($m) $m.GitCommits };   t = 'int'; norm = $true; better = 'high'; nurWennDa = $true })
     $zeilen.Add(@{ label = 'Ge&#228;nderte Dateien'; sel = { param($m) $m.FilesTotal };  t = 'int'; norm = $true; better = 'high'; nurWennErhoben = $true })
     $zeilen.Add(@{ label = 'Projekte/Kunden';       sel = { param($m) $m.ProjectCount }; t = 'int'; better = 'none' })
 
@@ -2094,10 +2207,10 @@ function Build-CompareBody {
 
     $fteTxt = (fmt $FteHours 0)
     $normTxt = if ($teamModus) {
-        "Mengen (Aufgaben, Planvolumen, Changesets, Dateien, offene Aufgaben) sind <b>je Vollzeitstelle</b> angegeben: Teamsumme geteilt durch die Vollzeit&#228;quivalente des Teams ($fteTxt h = 1 VZ&#196;). Sonst h&#228;tte das gr&#246;&#223;ere Team automatisch die besseren Zahlen. Der tats&#228;chliche Teamwert steht klein als &bdquo;absolut&ldquo; darunter.
+        "Mengen (Aufgaben, Planvolumen, Changesets, Git-Commits, Dateien, offene Aufgaben) sind <b>je Vollzeitstelle</b> angegeben: Teamsumme geteilt durch die Vollzeit&#228;quivalente des Teams ($fteTxt h = 1 VZ&#196;). Sonst h&#228;tte das gr&#246;&#223;ere Team automatisch die besseren Zahlen. Der tats&#228;chliche Teamwert steht klein als &bdquo;absolut&ldquo; darunter.
       <br>Alle Teamwerte entstehen aus <b>Teamsummen</b>, nicht aus Mittelwerten der Mitglieder: Die Genauigkeit eines Teams ist Summe-Ist durch Summe-Plan, Projekte z&#228;hlen als Vereinigungsmenge. &Uuml;bergaben innerhalb eines Teams verzerren nichts &ndash; die Stunden geh&#246;ren dem Team so oder so."
     } else {
-        "Mengen (Aufgaben, Planvolumen, Changesets, Dateien, offene Aufgaben) sind auf <b>$fteTxt-Std-Vollzeit hochgerechnet</b>, damit der Vergleich fair ist &ndash; der tats&#228;chliche Wert steht klein als &bdquo;absolut&ldquo; darunter."
+        "Mengen (Aufgaben, Planvolumen, Changesets, Git-Commits, Dateien, offene Aufgaben) sind auf <b>$fteTxt-Std-Vollzeit hochgerechnet</b>, damit der Vergleich fair ist &ndash; der tats&#228;chliche Wert steht klein als &bdquo;absolut&ldquo; darunter."
     }
     $titel = if ($teamModus) { 'Teams im Vergleich &ndash; fair nach Kapazit&#228;t' } else { 'Kennzahlen im Vergleich &ndash; fair nach Arbeitszeit' }
     $normHinweis = if ($teamModus) { "je Vollzeitstelle ($fteTxt h)" } else { "auf $fteTxt-h-Vollzeit hochgerechnet" }
@@ -2110,6 +2223,10 @@ function Build-CompareBody {
     $lesehilfe.Add("<div><b>Sch&auml;tzgenauigkeit</b> &ndash; Ist durch Plan &uuml;ber die erledigten Aufgaben mit Plan und Ist; 100 % = punktgenau, dar&uuml;ber mehr Aufwand als gesch&auml;tzt. <b>Geplant</b> und <b>Tats&auml;chlich</b> sind die Summen dieser Aufgaben. <b>Aufgaben bis/&uuml;ber $($script:LargeTaskHours) h</b> teilen die Genauigkeit nach Gr&ouml;&szlig;e: Laufen gro&szlig;e Aufgaben st&auml;rker &uuml;ber, lohnt es, sie zu teilen. <b>Termintreue</b> &ndash; Abschluss vor dem F&auml;lligkeitsdatum, ohne Datum innerhalb der Sch&auml;tzung plus 15 %.</div>")
     if ($sichtbareLabels -contains 'Umgesetzte User Storys und Fehler') {
         $lesehilfe.Add("<div><b>Umgesetzte User Storys und Fehler</b> &ndash; im Zeitraum geschlossen, zugeordnet der Person, die sie im Zustand &bdquo;Aktiv&ldquo; am l&auml;ngsten hatte; die QS z&auml;hlt dabei nicht, weil sie Vorg&auml;nge oft zuletzt h&auml;lt. Unabh&auml;ngig von gebuchten Stunden &ndash; z&auml;hlt auch Arbeit direkt am Vorgang ohne Unteraufgaben. Jeder Vorgang z&auml;hlt gleich, egal wie gro&szlig;. <b>QS-Abnahmen</b> &ndash; geschlossene User Storys und Fehler, an denen die QS des Teams beteiligt war; <i>f&uuml;r andere Teams</i> hei&szlig;t: umgesetzt von jemandem au&szlig;erhalb des Teams. Ohne QS-Rolle steht ein Strich.</div>")
+    }
+    if ($sichtbareLabels -contains 'Git-Commits') {
+        $gitQuelle = if ($GitProjects) { "der Projekte " + ((@($GitProjects) | ForEach-Object { "&bdquo;$(Esc $_)&ldquo;" }) -join ', ') } else { 'der ausgewerteten Projekte' }
+        $lesehilfe.Add("<div><b>Git-Commits</b> &ndash; Commits in den Git-Repositories $gitQuelle &uuml;ber alle aktuellen Zweige, nach Autordatum im Zeitraum. Aus TFVC portierte Changesets z&auml;hlen nicht &ndash; sie stecken schon in den Changesets &ndash;, Merges mit Git-Standardtext auch nicht. Zugeordnet &uuml;ber den Kontonamen in der E-Mail, ersatzweise &uuml;ber den Namen. Wie Changesets ein Aktivit&auml;tsma&szlig;: Wer in kleinen Schritten committet, hat mehr; wer nach einem Squash-Merge den Zweig l&ouml;scht, beh&auml;lt einen Commit je Pull Request.</div>")
     }
     if ($sichtbareLabels -contains 'Durchlaufzeit (Median)') {
         $lesehilfe.Add("<div><b>Durchlaufzeit</b> &ndash; Median der Tage von der Anlage bis zum Abschluss erledigter Aufgaben. Sie zeigt, wie ein Team Aufgaben nutzt &ndash; kurz f&uuml;r Sprintarbeit, lang f&uuml;r Sammelaufgaben &uuml;ber Wochen &ndash;, nicht wie schnell gearbeitet wird.</div>")
@@ -2282,6 +2399,13 @@ if ($wantCompare) {
                 catch { Write-Warning "Sprint-Zeitplan von '$p' nicht ladbar ($($_.Exception.Message))." }
             })
         }
+        # Git-Commits einmal fuer alle Teams (-GitProjects); @() haelt ein leeres Ergebnis von $null auseinander.
+        # Scheitert das Laden, entfaellt die Zeile - ein halbes Ergebnis saehe aus wie echte Zahlen.
+        $gitCommits = $null
+        if ($GitProjects -and -not $Demo) {
+            try { $gitCommits = @(Get-GitCommits -Base $base -Projects $GitProjects -From $periodFrom -To $periodTo -ApiVer $ApiVersion) }
+            catch { Write-Warning "Git-Commits nicht ladbar ($($_.Exception.Message)) - die Zeile Git-Commits entfaellt." }
+        }
         $teamNr = 0
         foreach ($t in $Teams) {
             $teamNr++
@@ -2377,6 +2501,12 @@ if ($wantCompare) {
                 $tm | Add-Member Delivery ([pscustomobject]@{ Delivered = 8 * $members.Count + 5 * $teamNr; DeliveredTypes = ''
                                                              QaAcceptances = $qsDemo; QaForOthers = $(if ($qsDemo) { [int]($qsDemo * 0.7) }) }) -Force
             }
+            # Code-Arbeit in Git (-GitProjects), neben den TFVC-Changesets
+            if ($null -ne $gitCommits) {
+                $tm | Add-Member GitCommits (Get-GitCommitCount -Commits $gitCommits -Accounts @($members | ForEach-Object { $_.Account }) -Names @($members | ForEach-Object { $_.Name })) -Force
+            } elseif ($Demo) {
+                $tm | Add-Member GitCommits (12 * $members.Count + 9 * $teamNr) -Force
+            }
             # Sprints: wo die Arbeit des Teams liegt, wie verlaesslich es plant, wie viel Sprintarbeit andere leisten
             if ($sprintPfad) {
                 $tm | Add-Member SprintPath $sprintPfad -Force
@@ -2436,6 +2566,11 @@ if ($wantCompare) {
             $lieferung   = Get-DeliveryAttribution -Revisions (Select-RevisionsByType -Revisions $alleRevisionen -Types $DeliveryTypes) -From $periodFrom -QaAccounts $qaKonten
             $wiederOffen = Get-ReopenedIds -Revisions $historie -From $periodFrom
         }
+        $gitCommits = $null
+        if ($GitProjects) {
+            try { $gitCommits = @(Get-GitCommits -Base $base -Projects $GitProjects -From $periodFrom -To $periodTo -ApiVer $ApiVersion) }
+            catch { Write-Warning "Git-Commits nicht ladbar ($($_.Exception.Message)) - die Zeile Git-Commits entfaellt." }
+        }
         foreach ($d in $Developers) {
             $nm = if ($d.Name) { $d.Name } elseif ($d.AssignedTo) { $d.AssignedTo } else { $d.Tfvc }
             $as = if ($d.AssignedTo) { $d.AssignedTo } else { '@Me' }
@@ -2462,13 +2597,14 @@ if ($wantCompare) {
                 $eigenesQs = @(if ([string]$d.Role -match $QaRolePattern) { Get-MemberAccount $d })
                 $m | Add-Member Delivery (Get-DeliveryStats -Attribution $lieferung -Accounts @(Get-MemberAccount $d) -QaAccounts $eigenesQs) -Force
             }
+            if ($null -ne $gitCommits) { $m | Add-Member GitCommits (Get-GitCommitCount -Commits $gitCommits -Accounts @(Get-MemberAccount $d) -Names @($nm)) -Force }
             $cmp += $m
         }
     }
     $css = Get-ReportCss
     # Unter der Tabelle: erst die Deutung der Zahlen, dann ihre Grenzen
     $unterTabelle = (Build-FindingsSection $Findings) + (Build-LimitationsSection $Limitations)
-    $bodyInner = Build-CompareBody $cmp $monthList $FteHours -AfterTable $unterTabelle -WorkDaysPerYear $WorkDaysPerYear
+    $bodyInner = Build-CompareBody $cmp $monthList $FteHours -AfterTable $unterTabelle -WorkDaysPerYear $WorkDaysPerYear -GitProjects $GitProjects
     $namenTxt = (($cmp | ForEach-Object { "<b>$(Esc $_.Name)</b>" }) -join ' &middot; ')
     $echtParam = if ($wantTeams) { '-Teams' } else { '-Developers' }
     $demoNote = if ($Demo) { "<div class='note'><b>Demo-Modus:</b> Beispieldaten zur Veranschaulichung. F&#252;r echte Zahlen ohne -Demo, mit $echtParam, ausf&#252;hren.</div>" } else { "" }
