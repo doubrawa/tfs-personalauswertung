@@ -94,6 +94,7 @@ param(
     [object[]]$Teams,
     [switch]$ShowMembers,
     [string]$Note,
+    [object[]]$Limitations,
     [switch]$Compare,
     [double]$FteHours = 40,
     [string]$ApiVersion = '5.0',
@@ -825,6 +826,10 @@ td.win .sub{color:#3f8f5b}
 .scroll table thead th{position:sticky;top:0;background:var(--card)}
 footer{color:var(--muted);font-size:12px;text-align:center;margin-top:24px}
 .note{background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;border-radius:10px;padding:10px 14px;font-size:13px;margin-bottom:20px}
+.grenzen{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:6px 32px}
+.grenzen h3{font-size:14px;margin:12px 0 4px}
+.grenzen ul{margin:0;padding-left:18px}
+.grenzen li{font-size:13.5px;margin:4px 0;line-height:1.5}
 @media (max-width:780px){.kpis{grid-template-columns:repeat(2,1fr)}.grid2,.split{grid-template-columns:1fr}}
 @media print{
   body{background:#fff}.wrap{max-width:none;padding:0}
@@ -1069,8 +1074,34 @@ function Build-DevDetail {
 "@
 }
 
+function Build-LimitationsSection {
+    <#
+      "Grenzen der Auswertung": Gruppen mit Titel und Punkten. Die Inhalte kommen vom Aufrufer,
+      weil sie an den Daten eines Laufs haengen (Quoten, Teamnamen) und nicht ins Werkzeug gehoeren.
+      Erwartet je Gruppe Titel/Punkte (oder Title/Items).
+    #>
+    param([object[]]$Groups)
+    $gruppen = @($Groups | Where-Object { $_ })
+    if ($gruppen.Count -eq 0) { return '' }
+    $bloecke = ($gruppen | ForEach-Object {
+        $titel  = if ($_.Titel) { [string]$_.Titel } else { [string]$_.Title }
+        $punkte = if ($_.Punkte) { @($_.Punkte) } else { @($_.Items) }
+        $li = ($punkte | Where-Object { $_ } | ForEach-Object { "<li>$(Esc ([string]$_))</li>" }) -join ''
+        "<div><h3>$(Esc $titel)</h3><ul>$li</ul></div>"
+    }) -join "`n"
+    return @"
+  <section class="card">
+    <h2>Grenzen der Auswertung</h2>
+    <p class="desc">Diese Punkte stellen einzelne Ergebnisse in Frage und geh&#246;ren zu jeder Lesart der Zahlen oben.</p>
+    <div class="grenzen">
+$bloecke
+    </div>
+  </section>
+"@
+}
+
 function Build-CompareBody {
-    param($Devs, $MonthList, $FteHours = 40)
+    param($Devs, $MonthList, $FteHours = 40, [string]$AfterTable = '')
     $cmp = @($Devs)
     # Teams erkennt man an MemberCount (siehe New-TeamMetrics); alles andere ist eine Person.
     $teamModus = @($cmp | Where-Object { $null -ne $_.PSObject.Properties['MemberCount'] }).Count -eq $cmp.Count
@@ -1204,6 +1235,7 @@ function Build-CompareBody {
     </table>
     </div>
   </section>
+$AfterTable
 
   <section class="card">
     <h2>Erledigte Aufgaben pro Monat <span style="font-size:13px;color:var(--muted);font-weight:400">($normHinweis)</span></h2>
@@ -1394,7 +1426,7 @@ if ($wantCompare) {
         }
     }
     $css = Get-ReportCss
-    $bodyInner = Build-CompareBody $cmp $monthList $FteHours
+    $bodyInner = Build-CompareBody $cmp $monthList $FteHours -AfterTable (Build-LimitationsSection $Limitations)
     $namenTxt = (($cmp | ForEach-Object { "<b>$(Esc $_.Name)</b>" }) -join ' &middot; ')
     $echtParam = if ($wantTeams) { '-Teams' } else { '-Developers' }
     $demoNote = if ($Demo) { "<div class='note'><b>Demo-Modus:</b> Beispieldaten zur Veranschaulichung. F&#252;r echte Zahlen ohne -Demo, mit $echtParam, ausf&#252;hren.</div>" } else { "" }

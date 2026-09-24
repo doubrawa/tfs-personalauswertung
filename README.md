@@ -146,6 +146,17 @@ in `NotCounted` und erscheint im Bericht unter „Nicht in der Kapazität" – s
 Leser, dass das Team größer ist als die gezählte Gruppe. `-Note '<Text>'` setzt einen
 Hinweis zur Methodik oben in den Bericht.
 
+**Grenzen der Auswertung:** `-Limitations` setzt direkt unter die Vergleichstabelle einen
+Abschnitt mit den Einschränkungen dieses Laufs – dort, wo der Leser die Zahlen gerade
+gelesen hat, nicht erst hinter den Detailtabellen. Erwartet Gruppen mit Titel und Punkten:
+
+```powershell
+-Limitations @(
+  @{ Titel='Messgrundlage'; Punkte=@('Gezählt wird nur, was als gebuchte Aufgabe im TFS steht.') },
+  @{ Titel='Kapazität';     Punkte=@('Wochenstunden sind angenommen, nicht aus der Personalverwaltung.') }
+)
+```
+
 ```powershell
 @{ Name='Team A'; NotCounted=@('Max Muster (Consultant)');
    Members=@( @{ Name='...'; AssignedTo='...'; Tfvc='DOMAIN\user'; Hours=40; Role='Softwareentwickler' } ) }
