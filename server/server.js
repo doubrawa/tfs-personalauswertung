@@ -188,6 +188,8 @@ async function fetchChangesets(cfg, author, fromDate, toDate, withFiles) {
 // --------------------------------------------------------------------------
 
 const DONE_STATES = ['Closed', 'Done', 'Resolved', 'Completed', 'Geschlossen', 'Erledigt', 'Behoben', 'Abgeschlossen', 'Fertig'];
+// Verworfene Vorgaenge: weder erledigt noch offen.
+const REMOVED_STATES = ['Removed', 'Entfernt'];
 
 function median(arr) {
   if (!arr.length) return 0;
@@ -200,8 +202,10 @@ function computeMetrics(name, hours, workItems, changesets, months) {
   const ml = months;
   for (const it of workItems) it.doneDate = it.closed || it.changed;
   const done = workItems.filter((w) => DONE_STATES.includes(w.state));
-  const open = workItems.filter((w) => !DONE_STATES.includes(w.state));
-  const est = workItems.filter((w) => w.original > 0);
+  const open = workItems.filter((w) => !DONE_STATES.includes(w.state) && !REMOVED_STATES.includes(w.state));
+  // Nur abgeschlossene Aufgaben mit Plan UND Ist: offene sind noch nicht voll gebucht, ungebuchte
+  // gar nicht - beide druecken Ist/Plan nach unten, ohne dass jemand schneller war als geschaetzt.
+  const est = done.filter((w) => w.original > 0 && w.completed > 0);
   const planned = est.reduce((s, w) => s + w.original, 0);
   const actual = est.reduce((s, w) => s + w.completed, 0);
   const accuracy = planned > 0 ? (100 * actual) / planned : 0;
@@ -226,7 +230,7 @@ function computeMetrics(name, hours, workItems, changesets, months) {
   const countByMonth = [], plannedByMonth = [], actualByMonth = [], csByMonth = [];
   for (const m of ml) {
     const miDone = done.filter((w) => monthKeyOf(w.doneDate) === m.key);
-    const miEst = miDone.filter((w) => w.original > 0);
+    const miEst = miDone.filter((w) => w.original > 0 && w.completed > 0);
     countByMonth.push(miDone.length);
     plannedByMonth.push(miEst.reduce((s, w) => s + w.original, 0));
     actualByMonth.push(miEst.reduce((s, w) => s + w.completed, 0));

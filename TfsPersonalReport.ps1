@@ -119,6 +119,8 @@ $inv  = [System.Globalization.CultureInfo]::InvariantCulture  # fuer SVG-Koordin
 # -BookedType benennt den Typ um, falls eine Collection ihn anders nennt (z.B. 'Task').
 $script:BookedTypeName = $BookedType
 $script:CountAllTypes  = [bool]$AllTypes
+# Verworfene Vorgaenge: weder erledigt noch offen.
+$script:RemovedStates  = @('Removed','Entfernt')
 
 function Select-BookedItems {
     param($Items)
@@ -851,8 +853,11 @@ function Get-DevMetrics {
     # keine Doppelzaehlung, und eine User Story im Projekt X belegt die Einarbeitung genauso.
     $wiB  = Select-BookedItems -Items $wi
     $done = @($wiB | Where-Object { $DoneStates -contains $_.State })
-    $open = @($wiB | Where-Object { $DoneStates -notcontains $_.State })
-    $est  = @($wiB | Where-Object { $_.Original -gt 0 })
+    $open = @($wiB | Where-Object { $DoneStates -notcontains $_.State -and $script:RemovedStates -notcontains $_.State })
+    # Schaetzgenauigkeit nur ueber ABGESCHLOSSENE Aufgaben mit Plan UND Ist. Eine offene Aufgabe hat
+    # ihre Stunden noch nicht voll gebucht, eine ungebuchte gar keine - beide druecken Ist/Plan nach
+    # unten, ohne dass jemand schneller war als geschaetzt.
+    $est  = @($done | Where-Object { $_.Original -gt 0 -and $_.Completed -gt 0 })
     $planned = [double](($est | Measure-Object Original -Sum).Sum)
     $actual  = [double](($est | Measure-Object Completed -Sum).Sum)
     $acc = if ($planned -gt 0) { 100 * $actual / $planned } else { 0 }
@@ -880,7 +885,7 @@ function Get-DevMetrics {
     $pbm = @(); $abm = @(); $cbm = @(); $csbm = @()
     foreach ($mk in $MonthList.Key) {
         $miDone = $done   | Where-Object { $_.DoneDate -and $_.DoneDate.ToString('yyyy-MM') -eq $mk }
-        $miEst  = $miDone | Where-Object { $_.Original -gt 0 }
+        $miEst  = $miDone | Where-Object { $_.Original -gt 0 -and $_.Completed -gt 0 }
         $pbm  += [double](($miEst | Measure-Object Original -Sum).Sum)
         $abm  += [double](($miEst | Measure-Object Completed -Sum).Sum)
         $cbm  += [double](@($miDone).Count)
@@ -1529,10 +1534,10 @@ $doneStates = @('Closed','Done','Resolved','Completed','Geschlossen','Erledigt',
 # $workItems bleibt vollstaendig fuer Kennzahlen ohne Aufwandsbezug.
 $bookedItems = Select-BookedItems -Items $workItems
 $doneItems = @($bookedItems | Where-Object { $doneStates -contains $_.State })
-$openItems = @($bookedItems | Where-Object { $doneStates -notcontains $_.State })
+$openItems = @($bookedItems | Where-Object { $doneStates -notcontains $_.State -and $script:RemovedStates -notcontains $_.State })
 
-# 1) Geplant vs. tatsaechlich
-$estItems = @($bookedItems | Where-Object { $_.Original -gt 0 })
+# 1) Geplant vs. tatsaechlich - nur abgeschlossene Aufgaben mit Plan und Ist (siehe Get-DevMetrics)
+$estItems = @($doneItems | Where-Object { $_.Original -gt 0 -and $_.Completed -gt 0 })
 $totalPlanned = ($estItems | Measure-Object Original -Sum).Sum
 $totalActual  = ($estItems | Measure-Object Completed -Sum).Sum
 $overallAccuracy = if ($totalPlanned -gt 0) { 100 * $totalActual / $totalPlanned } else { 0 }
@@ -1570,7 +1575,7 @@ $monthKeys = $monthList.Key
 $plannedByMonth = @(); $actualByMonth = @(); $countByMonth = @(); $csByMonth = @()
 foreach ($mk in $monthKeys) {
     $miDone = $doneItems | Where-Object { $_.DoneDate -and $_.DoneDate.ToString('yyyy-MM') -eq $mk }
-    $miEst  = $miDone     | Where-Object { $_.Original -gt 0 }
+    $miEst  = $miDone     | Where-Object { $_.Original -gt 0 -and $_.Completed -gt 0 }
     $plannedByMonth += [double](($miEst | Measure-Object Original -Sum).Sum)
     $actualByMonth  += [double](($miEst | Measure-Object Completed -Sum).Sum)
     $countByMonth   += [double](@($miDone).Count)
@@ -1624,7 +1629,7 @@ if ($soloStats) {
 # KPI-Karten
 $kpis = @(
     @{ label='Aufgaben erledigt'; value=[string]$doneItems.Count; sub="$($openItems.Count) noch offen"; cls='' },
-    @{ label='Geplant (gesamt)';  value="$(fmt $totalPlanned 0) h"; sub="$($estItems.Count) gesch&#228;tzte Aufgaben"; cls='' },
+    @{ label='Geplant (gesamt)';  value="$(fmt $totalPlanned 0) h"; sub="$($estItems.Count) erledigte Aufgaben mit Plan und Ist"; cls='' },
     @{ label='Tats&#228;chlich (gesamt)'; value="$(fmt $totalActual 0) h"; sub="erfasste Arbeitszeit"; cls='' },
     @{ label='Sch&#228;tzgenauigkeit'; value="$(fmt $overallAccuracy 0) %"; sub='Ist / Plan (100% = punktgenau)'; cls=$accClass },
     @{ label='Termintreue'; value=$(if(($onTime+$late) -gt 0){"$([math]::Round(100*$onTime/($onTime+$late))) %"}else{'n/a'}); sub="$onTime von $($onTime+$late) p&#252;nktlich"; cls='' },
