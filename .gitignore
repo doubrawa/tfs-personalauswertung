@@ -1,6 +1,7 @@
 # Generierte Reports (enthalten echte Projekt-/Personendaten!) - NICHT docs/ (Frontend)
 Personalauswertung_*.html
 Entwicklervergleich_*.html
+Teamvergleich_*.html
 Personalgespraech_*.html
 *_Demo_*.html
 

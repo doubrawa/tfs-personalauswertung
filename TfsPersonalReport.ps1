@@ -91,6 +91,8 @@ param(
     [string]$Name,
     [string]$AssignedTo = '@Me',
     [hashtable[]]$Developers,
+    [object[]]$Teams,
+    [switch]$ShowMembers,
     [switch]$Compare,
     [double]$FteHours = 40,
     [string]$ApiVersion = '5.0',
@@ -151,6 +153,7 @@ function Format-Metric {
     param([double]$Value, [string]$Type)
     if ($Type -eq 'int') { return [string][int][math]::Round($Value) }
     elseif ($Type -eq 'h') { return "$(fmt $Value 0) h" }
+    elseif ($Type -eq 'dec') { return (fmt $Value 1) }
     else { return "$(fmt $Value 0) %" }
 }
 
@@ -374,13 +377,28 @@ function Add-HandoverInfo {
       stammen. Ein blosser Zuweisungswechsel zaehlt bewusst NICHT als Mitarbeit:
       In vielen Teams laeuft die Ticketverteilung ueber zwischengeschaltete Konten,
       die selbst nie Stunden buchen.
+
+      Mit -TeamAccounts gilt die Teamsicht: Fremd ist nur, was jemand AUSSERHALB
+      des Teams gebucht hat. Uebergaben innerhalb des Teams verzerren die
+      Teamsumme nicht - die Stunden gehoeren dem Team so oder so.
     #>
-    param($Items, [hashtable]$Ownership)
+    param($Items, [hashtable]$Ownership, [string[]]$TeamAccounts)
+    $team = $null
+    if ($TeamAccounts) {
+        $team = @{}
+        foreach ($a in $TeamAccounts) { if ($a) { $team[$a.ToLower()] = $true } }
+    }
     foreach ($it in @($Items)) {
         $info = if ($Ownership -and $Ownership.ContainsKey([int]$it.Id)) { $Ownership[[int]$it.Id] } else { $null }
         $foreign = 0.0
         $contrib = @()
-        if ($info) { $foreign = [double]$info.Foreign; $contrib = @($info.Contributors) }
+        if ($info -and $team) {
+            foreach ($k in $info.Hours.Keys) {
+                if (-not $team.ContainsKey($k)) { $foreign += [double]$info.Hours[$k]; $contrib += $k }
+            }
+        } elseif ($info) {
+            $foreign = [double]$info.Foreign; $contrib = @($info.Contributors)
+        }
         $it | Add-Member -NotePropertyName ForeignHours -NotePropertyValue $foreign -Force
         $it | Add-Member -NotePropertyName SoloWork -NotePropertyValue ($foreign -le 0.001) -Force
         $it | Add-Member -NotePropertyName Contributors -NotePropertyValue $contrib -Force
@@ -447,12 +465,14 @@ function Get-ChangesetData {
 # ---------------------------------------------------------------------------
 
 function New-DemoWorkItems {
-    param([int]$Months, [int]$Seed = 20260614)
+    # IdOffset: mehrere Demo-Personen in einem Team brauchen disjunkte IDs, sonst haelt
+    # die Duplikatpruefung beim Zusammenfuehren ihre Vorgaenge fuer dieselben.
+    param([int]$Months, [int]$Seed = 20260614, [int]$IdOffset = 0)
     $rnd = [System.Random]::new($Seed)
     # Typnamen wie in der echten Collection, damit der Demo-Modus denselben Typfilter durchlaeuft.
     $typeWeights = @('Aufgabe','Aufgabe','Aufgabe','Aufgabe','Fehler','User Story','User Story')
     $items = @()
-    $id = 41200
+    $id = 41200 + $IdOffset
     for ($m = $Months - 1; $m -ge 0; $m--) {
         $count = $rnd.Next(2, 7)
         for ($k = 0; $k -lt $count; $k++) {
@@ -490,10 +510,10 @@ function New-DemoWorkItems {
 }
 
 function New-DemoChangesets {
-    param([int]$Months, [int]$Seed = 7)
+    param([int]$Months, [int]$Seed = 7, [int]$IdOffset = 0)
     $rnd = [System.Random]::new($Seed)
     $list = @()
-    $id = 88100
+    $id = 88100 + $IdOffset
     for ($m = $Months - 1; $m -ge 0; $m--) {
         $count = $rnd.Next(4, 20)
         for ($k = 0; $k -lt $count; $k++) {
@@ -761,6 +781,10 @@ function Get-DevMetrics {
     $planned = [double](($est | Measure-Object Original -Sum).Sum)
     $actual  = [double](($est | Measure-Object Completed -Sum).Sum)
     $acc = if ($planned -gt 0) { 100 * $actual / $planned } else { 0 }
+    # Geliefertes Planvolumen: Schaetzsumme der ABGESCHLOSSENEN Aufgaben. Anders als die
+    # Stueckzahl gewichtet sie nach Aufgabengroesse - wer grosse Aufgaben erledigt, wird
+    # nicht schlechter gestellt als jemand, der viele kleine abhakt.
+    $donePlanned = [double](($done | Where-Object { $_.Original -gt 0 } | Measure-Object Original -Sum).Sum)
     $onBudget = @($est | Where-Object { $_.Completed -le $_.Original * 1.10 -and $_.Completed -gt 0 }).Count
     $budgetPct = if ($est.Count -gt 0) { 100 * $onBudget / $est.Count } else { 0 }
     $solo = Get-SoloStats -EstItems $est
@@ -799,6 +823,7 @@ function Get-DevMetrics {
         DoneCount = $done.Count; OpenCount = $open.Count
         TotalCount = $wi.Count; BookedCount = $wiB.Count
         Planned = $planned; Actual = $actual; Accuracy = $acc; BudgetPct = $budgetPct; EstCount = $est.Count
+        DonePlanned = $donePlanned
         Solo = $solo
         OnTime = $onTime; Late = $late; TermintreuePct = $ttPct
         ProjectCount = $projCount
@@ -806,6 +831,90 @@ function Get-DevMetrics {
         PlannedByMonth = $pbm; ActualByMonth = $abm; CountByMonth = $cbm; CsByMonth = $csbm
         Deviations = $dev
     }
+}
+
+# ---------------------------------------------------------------------------
+# Teams
+# ---------------------------------------------------------------------------
+
+function Get-MemberAccount {
+    <#  Kontoname eines Teammitglieds, wie ihn die Revisionshistorie fuehrt ("jdoe").  #>
+    param($Member)
+    if ($Member.Account) { return ([string]$Member.Account).ToLower() }
+    if ($Member.Tfvc)    { return Get-AccountName ([string]$Member.Tfvc) }
+    if (-not $Member.AssignedTo -or $Member.AssignedTo -eq '@Me') { return ([string]$env:USERNAME).ToLower() }
+    return Get-AccountName ([string]$Member.AssignedTo)
+}
+
+function New-TeamMetrics {
+    <#
+      Ein Team ist fuer die Auswertung ein gepoolter Entwickler: Vorgaenge und
+      Changesets aller Mitglieder zusammengefuehrt, Wochenstunden aufsummiert.
+      Dadurch entstehen alle Kennzahlen aus TEAMSUMMEN - die Genauigkeit ist
+      Summe-Ist durch Summe-Plan des Teams, nicht der Mittelwert der Quoten seiner
+      Mitglieder, und Projekte zaehlen als Vereinigungsmenge, nicht als Summe.
+
+      MemberData: je Mitglied @{ Name; Hours; Account; WorkItems; Changesets }
+    #>
+    param([string]$Name, $MemberData, $MonthList, $DoneStates, [double]$FteHours = 40, [switch]$WithMemberMetrics)
+    $wi = New-Object System.Collections.Generic.List[object]
+    $cs = New-Object System.Collections.Generic.List[object]
+    $seenWi = @{}; $seenCs = @{}
+    foreach ($md in @($MemberData)) {
+        foreach ($x in @($md.WorkItems))  { if ($x -and -not $seenWi.ContainsKey([int]$x.Id)) { $seenWi[[int]$x.Id] = $true; $wi.Add($x) } }
+        foreach ($c in @($md.Changesets)) { if ($c -and -not $seenCs.ContainsKey([int]$c.Id)) { $seenCs[[int]$c.Id] = $true; $cs.Add($c) } }
+    }
+    $m = Get-DevMetrics -Name $Name -WorkItems $wi.ToArray() -Changesets $cs.ToArray() -MonthList $MonthList -DoneStates $DoneStates
+    $hours = [double]((@($MemberData) | ForEach-Object { [double]$_.Hours } | Measure-Object -Sum).Sum)
+    $count = @($MemberData).Count
+    $fte = if ($FteHours -gt 0) { $hours / $FteHours } else { 0 }
+    $members = @(foreach ($md in @($MemberData)) {
+        $mm = $null
+        if ($WithMemberMetrics) {
+            $mm = Get-DevMetrics -Name $md.Name -WorkItems @($md.WorkItems) -Changesets @($md.Changesets) -MonthList $MonthList -DoneStates $DoneStates
+        }
+        [pscustomobject]@{ Name = $md.Name; Hours = [double]$md.Hours; Metrics = $mm }
+    })
+    $personTxt = if ($count -eq 1) { '1 Person' } else { "$count Personen" }
+    $m | Add-Member Hours $hours -Force
+    $m | Add-Member MemberCount $count -Force
+    $m | Add-Member Fte $fte -Force
+    $m | Add-Member Members $members -Force
+    $m | Add-Member Subtitle "$personTxt &middot; $(fmt $hours 0) h/Woche &middot; $(fmt $fte 1) VZ&#196;" -Force
+    return $m
+}
+
+function Build-TeamMembersSection {
+    <#
+      Zusammensetzung eines Teams. Namen und Wochenstunden stehen immer da - ohne
+      sie laesst sich kein Teamvergleich nachvollziehen. Leistungswerte je Person
+      nur mit -ShowMembers: Der Bericht ist fuer den Vergleich von Teams gebaut,
+      nicht von Personen.
+    #>
+    param($Team)
+    $mitWerten = @($Team.Members | Where-Object { $_.Metrics }).Count -gt 0
+    if ($mitWerten) {
+        $kopf = "<tr><th>Mitglied</th><th class='num'>h/Woche</th><th class='num'>Aufgaben erledigt</th><th class='num'>Geplant</th><th class='num'>Sch&#228;tzgenauigkeit</th></tr>"
+        $zeilen = ($Team.Members | ForEach-Object {
+            $mm = $_.Metrics
+            "<tr><td>$(Esc $_.Name)</td><td class='num'>$(fmt $_.Hours 0)</td><td class='num'>$($mm.DoneCount)</td><td class='num'>$(fmt $mm.Planned 0) h</td><td class='num'>$(fmt $mm.Accuracy 0) %</td></tr>"
+        }) -join "`n"
+        $hinweis = 'Leistungswerte je Person, weil -ShowMembers gesetzt ist. Aufgaben und Plan-Stunden addieren sich zu den Teamwerten; die Genauigkeit des Teams ist die Quote der Summen, nicht der Mittelwert.'
+    } else {
+        $kopf = "<tr><th>Mitglied</th><th class='num'>h/Woche</th></tr>"
+        $zeilen = ($Team.Members | ForEach-Object { "<tr><td>$(Esc $_.Name)</td><td class='num'>$(fmt $_.Hours 0)</td></tr>" }) -join "`n"
+        $hinweis = 'Nur die Zusammensetzung &ndash; Leistungswerte je Person zeigt der Bericht erst mit -ShowMembers.'
+    }
+    return @"
+  <section class="card">
+    <h2>Zusammensetzung &ndash; $(Esc $Team.Name)</h2>
+    <p class="desc">$($Team.Subtitle). $hinweis</p>
+    <table class="cmp">
+      <thead>$kopf</thead>
+      <tbody>$zeilen</tbody>
+    </table>
+  </section>
+"@
 }
 
 function Build-DevDetail {
@@ -870,14 +979,19 @@ function Build-DevDetail {
 function Build-CompareBody {
     param($Devs, $MonthList, $FteHours = 40)
     $cmp = @($Devs)
-    # Normierungsfaktor je Entwickler: Output-Kennzahlen werden auf Vollzeit hochgerechnet,
-    # damit Teilzeit nicht automatisch schlechter dasteht.
+    # Teams erkennt man an MemberCount (siehe New-TeamMetrics); alles andere ist eine Person.
+    $teamModus = @($cmp | Where-Object { $null -ne $_.PSObject.Properties['MemberCount'] }).Count -eq $cmp.Count
+    $einheit = if ($teamModus) { 'Teams' } else { 'Entwickler' }
+    # Normierungsfaktor je Spalte: Output-Kennzahlen werden auf eine Vollzeitstelle umgerechnet.
+    # Bei einer Person gleicht das Teilzeit aus, bei einem Team die Teamgroesse - ein Team mit
+    # fuenf Leuten liefert zwangslaeufig mehr als eines mit zwei.
     $faktor = @($cmp | ForEach-Object { if ($_.Hours -gt 0) { $FteHours / $_.Hours } else { 1 } })
 
     # sel = wie der Wert aus einem Entwickler-Objekt kommt; norm = auf Vollzeit hochrechnen;
     # better = welcher Wert gruen markiert wird (high | low | acc | none).
     $rowsDef = @(
         @{ label = 'Aufgaben erledigt';      sel = { param($m) $m.DoneCount };      t = 'int'; norm = $true;  better = 'high' },
+        @{ label = 'Geliefertes Planvolumen'; sel = { param($m) $m.DonePlanned };   t = 'h';   norm = $true;  better = 'high' },
         @{ label = 'Offene Aufgaben';         sel = { param($m) $m.OpenCount };      t = 'int'; norm = $false; better = 'none' },
         @{ label = 'Geplant';                 sel = { param($m) $m.Planned };        t = 'h';   norm = $false; better = 'none' },
         @{ label = 'Tats&#228;chlich';        sel = { param($m) $m.Actual };         t = 'h';   norm = $false; better = 'none' },
@@ -889,12 +1003,28 @@ function Build-CompareBody {
     )
 
     # Nur mit -WithHandovers vorhanden: dieselbe Kennzahl ohne uebernommene Aufgaben.
+    # Eingefuegt direkt hinter der Schaetzgenauigkeit - Position ueber das Label gesucht,
+    # damit eine weitere Zeile weiter oben den Einschub nicht verschiebt.
     $alleSolo = @($cmp | Where-Object { $_.Solo }).Count -eq $cmp.Count
     if ($alleSolo) {
-        $rowsDef = @($rowsDef[0..4]) + @(
-            @{ label = '&nbsp;&nbsp;davon allein bearbeitet'; sel = { param($m) $m.Solo.Accuracy };     t = 'pct'; norm = $false; better = 'acc' },
-            @{ label = 'Fremde Stunden in den Ist-Werten';    sel = { param($m) $m.Solo.ForeignHours }; t = 'h';   norm = $false; better = 'none' }
-        ) + @($rowsDef[5..($rowsDef.Count - 1)])
+        $pos = 0
+        for ($i = 0; $i -lt $rowsDef.Count; $i++) { if ($rowsDef[$i].label -eq 'Sch&#228;tzgenauigkeit') { $pos = $i } }
+        $soloLabel   = if ($teamModus) { '&nbsp;&nbsp;davon nur im Team bearbeitet' } else { '&nbsp;&nbsp;davon allein bearbeitet' }
+        $fremdLabel  = if ($teamModus) { 'Stunden teamfremder Personen' } else { 'Fremde Stunden in den Ist-Werten' }
+        # PowerShell-Bereiche zaehlen rueckwaerts, wenn Start > Ende (10..9 = 10, 9) - darum absichern.
+        $danach = if ($pos -lt $rowsDef.Count - 1) { @($rowsDef[($pos + 1)..($rowsDef.Count - 1)]) } else { @() }
+        $rowsDef = @($rowsDef[0..$pos]) + @(
+            @{ label = $soloLabel;  sel = { param($m) $m.Solo.Accuracy };     t = 'pct'; norm = $false; better = 'acc' },
+            @{ label = $fremdLabel; sel = { param($m) $m.Solo.ForeignHours }; t = 'h';   norm = $false; better = 'none' }
+        ) + $danach
+    }
+
+    # Teamzeilen vorneweg: Groesse und Kapazitaet, ohne die kein Teamwert einzuordnen ist.
+    if ($teamModus) {
+        $rowsDef = @(
+            @{ label = 'Personen';                   sel = { param($m) $m.MemberCount }; t = 'int'; norm = $false; better = 'none' },
+            @{ label = 'Vollzeit&#228;quivalente';   sel = { param($m) $m.Fte };         t = 'dec'; norm = $false; better = 'none' }
+        ) + $rowsDef
     }
 
     $tableRows = ($rowsDef | ForEach-Object {
@@ -934,21 +1064,33 @@ function Build-CompareBody {
     $chartCs    = New-MultiBarChart -Labels $MonthList.Label -Series (& $reihe 'CsByMonth'     $true)  -Unit ''
     $chartHours = New-MultiBarChart -Labels $MonthList.Label -Series (& $reihe 'ActualByMonth' $false) -Unit 'h'
 
+    # Untertitel je Spalte: Teams bringen ihn mit (Personen, Stunden, VZAe), Personen nur die Stunden.
+    $untertitel = { param($m) if ($m.Subtitle) { $m.Subtitle } else { "$($m.Hours) h/Woche" } }
     $kopfZellen = @(for ($i = 0; $i -lt $cmp.Count; $i++) {
-        "<th class='num'>$(Esc $cmp[$i].Name)<div class='sub'>$($cmp[$i].Hours) h/Woche</div></th>"
+        "<th class='num'>$(Esc $cmp[$i].Name)<div class='sub'>$(& $untertitel $cmp[$i])</div></th>"
     }) -join ''
-    $werTxt = (($cmp | ForEach-Object { "<b>$(Esc $_.Name)</b> $($_.Hours) h/Woche" }) -join ', ')
+    $werTxt = (($cmp | ForEach-Object { "<b>$(Esc $_.Name)</b> ($(& $untertitel $_))" }) -join ', ')
     $detailBloecke = (($cmp | ForEach-Object {
-        "  <h2 style=`"margin:34px 0 10px;font-size:21px;border-bottom:2px solid var(--line);padding-bottom:8px`">Detailauswertung &middot; $(Esc $_.Name)</h2>`n" + (Build-DevDetail $_ $MonthList)
+        $kopf = "  <h2 style=`"margin:34px 0 10px;font-size:21px;border-bottom:2px solid var(--line);padding-bottom:8px`">Detailauswertung &middot; $(Esc $_.Name)</h2>`n"
+        $team = if ($teamModus) { Build-TeamMembersSection $_ } else { '' }
+        $kopf + $team + (Build-DevDetail $_ $MonthList)
     }) -join "`n")
 
     $fteTxt = (fmt $FteHours 0)
+    $normTxt = if ($teamModus) {
+        "Output-Kennzahlen (Aufgaben, Planvolumen, Changesets, Dateien) sind <b>je Vollzeitstelle</b> angegeben: Teamsumme geteilt durch die Vollzeit&#228;quivalente des Teams ($fteTxt h = 1 VZ&#196;). Sonst h&#228;tte das gr&#246;&#223;ere Team automatisch die besseren Zahlen. Der tats&#228;chliche Teamwert steht klein als &bdquo;absolut&ldquo; darunter.
+      <br>Alle Teamwerte entstehen aus <b>Teamsummen</b>, nicht aus Mittelwerten der Mitglieder: Die Genauigkeit eines Teams ist Summe-Ist durch Summe-Plan, Projekte z&#228;hlen als Vereinigungsmenge. &Uuml;bergaben innerhalb eines Teams verzerren nichts &ndash; die Stunden geh&#246;ren dem Team so oder so."
+    } else {
+        "Output-Kennzahlen (Aufgaben, Planvolumen, Changesets, Dateien) sind auf <b>$fteTxt-Std-Vollzeit hochgerechnet</b>, damit der Vergleich fair ist &ndash; der tats&#228;chliche Wert steht klein als &bdquo;absolut&ldquo; darunter."
+    }
+    $titel = if ($teamModus) { 'Teams im Vergleich &ndash; fair nach Kapazit&#228;t' } else { 'Kennzahlen im Vergleich &ndash; fair nach Arbeitszeit' }
+    $normHinweis = if ($teamModus) { "je Vollzeitstelle ($fteTxt h)" } else { "auf $fteTxt-h-Vollzeit hochgerechnet" }
     return @"
   <section class="card">
-    <h2>Kennzahlen im Vergleich &ndash; fair nach Arbeitszeit</h2>
+    <h2>$titel</h2>
     <p class="desc">
-      Verglichen werden $($cmp.Count) Entwickler: $werTxt.
-      Output-Kennzahlen (Aufgaben, Changesets, Dateien) sind auf <b>$fteTxt-Std-Vollzeit hochgerechnet</b>, damit der Vergleich fair ist &ndash; der tats&#228;chliche Wert steht klein als &bdquo;absolut&ldquo; darunter.
+      Verglichen werden $($cmp.Count) $($einheit): $werTxt.
+      $normTxt
       Quoten (Genauigkeit, Termintreue) und Stundenwerte sind arbeitszeitunabh&#228;ngig und bleiben unver&#228;ndert.
       Gr&#252;n = der jeweils g&#252;nstigste Wert; bei Gleichstand wird nichts hervorgehoben.
       <br>$(Esc (Get-TypeScopeNote))
@@ -962,12 +1104,12 @@ function Build-CompareBody {
   </section>
 
   <section class="card">
-    <h2>Erledigte Aufgaben pro Monat <span style="font-size:13px;color:var(--muted);font-weight:400">(auf $fteTxt-h-Vollzeit hochgerechnet)</span></h2>
+    <h2>Erledigte Aufgaben pro Monat <span style="font-size:13px;color:var(--muted);font-weight:400">($normHinweis)</span></h2>
     $chartTasks
   </section>
 
   <section class="card">
-    <h2>Changesets pro Monat <span style="font-size:13px;color:var(--muted);font-weight:400">(auf $fteTxt-h-Vollzeit hochgerechnet)</span></h2>
+    <h2>Changesets pro Monat <span style="font-size:13px;color:var(--muted);font-weight:400">($normHinweis)</span></h2>
     $chartCs
   </section>
 
@@ -1010,12 +1152,86 @@ $doneStates = @('Closed','Done','Resolved','Completed','Geschlossen','Erledigt',
 $genDate    = (Get-Date).ToString('dd.MM.yyyy HH:mm', $deDE)
 $periodTxt  = "$($periodFrom.ToString('dd.MM.yyyy', $deDE)) &ndash; $($periodTo.ToString('dd.MM.yyyy', $deDE))"
 
-# --- Vergleichsmodus: beliebig viele Entwickler ---
-$wantCompare = ($Developers -and $Developers.Count -ge 2) -or ($Demo -and $Compare)
+# --- Vergleichsmodus: Teams oder beliebig viele Entwickler ---
+$wantTeams   = [bool]$Teams
+# Ueber "powershell -File" kommt -Teams 'A','B' als EIN String "A,B" an statt als Array
+# (Aufruf aus Batch-Dateien oder geplanten Aufgaben). Reine Namenslisten deshalb auftrennen.
+if ($wantTeams) {
+    $Teams = @(foreach ($t in $Teams) {
+        if ($t -is [string] -and $t -match ',') { $t -split '\s*,\s*' | Where-Object { $_ } } else { $t }
+    })
+}
+$wantCompare = $wantTeams -or ($Developers -and $Developers.Count -ge 2) -or ($Demo -and $Compare)
 if ($wantCompare) {
-    Write-Host "[Vergleichsmodus]" -ForegroundColor Yellow
     $cmp = @()
-    if ($Demo) {
+    $berichtName = 'Entwicklervergleich'
+    if ($wantTeams) {
+        Write-Host "[Teamvergleich]" -ForegroundColor Yellow
+        if (-not $Demo) {
+            if (-not $CollectionUrl) { throw "Bitte -CollectionUrl angeben (oder -Demo -Teams 'Team A','Team B' zum Ausprobieren)." }
+            $base = $CollectionUrl.TrimEnd('/')
+            Write-Host "Lade Daten von $base (Teamvergleich) ..." -ForegroundColor Gray
+        }
+        $kontoTeam = @{}   # Konto -> Team, um Doppelmitgliedschaften zu erkennen
+        $teamNr = 0
+        foreach ($t in $Teams) {
+            $teamNr++
+            # Im Demo-Modus genuegen Teamnamen (-Demo -Teams 'A','B'); die Mitglieder werden erzeugt.
+            $tName = if ($t -is [string]) { $t } elseif ($t.Name) { [string]$t.Name } else { "Team $teamNr" }
+            $members = @()
+            if ($Demo) {
+                $anz = if ($t -isnot [string] -and $t.Members) { @($t.Members).Count } else { 2 + ($teamNr % 3) }
+                for ($k = 1; $k -le $anz; $k++) {
+                    $seed   = 1000 * $teamNr + 17 * $k
+                    $offset = 100000 * $teamNr + 10000 * $k
+                    $members += @{
+                        Name = "$tName $k"; Hours = @(40, 40, 30, 25, 40)[($teamNr + $k) % 5]; Account = "demo$teamNr$k"
+                        WorkItems  = New-DemoWorkItems  -Months $Months -Seed $seed       -IdOffset $offset
+                        Changesets = New-DemoChangesets -Months $Months -Seed ($seed + 5) -IdOffset $offset
+                    }
+                }
+            } else {
+                if ($t -is [string] -or -not $t.Members) {
+                    throw "Team '$tName' hat keine Mitglieder. Aufbau: @{ Name='Team A'; Members=@( @{ Name='...'; AssignedTo='Vorname Nachname'; Tfvc='DOMAIN\user'; Hours=40 } ) }"
+                }
+                foreach ($d in @($t.Members)) {
+                    $nm  = if ($d.Name) { $d.Name } elseif ($d.AssignedTo) { $d.AssignedTo } else { $d.Tfvc }
+                    $as  = if ($d.AssignedTo) { $d.AssignedTo } else { '@Me' }
+                    $tf  = if ($d.Tfvc) { $d.Tfvc } else { $as }
+                    $hrs = if ($d.Hours) { [double]$d.Hours } else { $FteHours }
+                    Write-Host "  $tName / $nm  (AssignedTo=$as, TFVC=$tf, $hrs h/Woche)" -ForegroundColor DarkGray
+                    if ($WithHandovers -and -not $d.Tfvc -and -not $d.Account) {
+                        Write-Warning "$nm hat kein Tfvc-Konto. Mit -WithHandovers zaehlen seine Buchungen auf Aufgaben von Teamkollegen dann als teamfremd."
+                    }
+                    $wi = Get-WorkItemData -Base $base -Proj $Project -Days $days -ApiVer $ApiVersion -AssignedTo $as
+                    try { $csx = Get-ChangesetData -Base $base -Author $tf -From $periodFrom -To $periodTo -ApiVer $ApiVersion -WithFiles:$IncludeChangesetFiles }
+                    catch { Write-Warning "Changesets fuer $nm nicht ladbar ($($_.Exception.Message))."; $csx = @() }
+                    $members += @{ Name = $nm; Hours = $hrs; Account = (Get-MemberAccount $d); WorkItems = $wi; Changesets = $csx }
+                }
+            }
+            # Wer in zwei Teams steht, dessen Arbeit zaehlt in beiden - das muss man wissen.
+            foreach ($mb in $members) {
+                if ($mb.Account -and $kontoTeam.ContainsKey($mb.Account) -and $kontoTeam[$mb.Account] -ne $tName) {
+                    Write-Warning "$($mb.Name) steht in '$($kontoTeam[$mb.Account])' und in '$tName' - die Arbeit zaehlt in beiden Teams."
+                }
+                if ($mb.Account) { $kontoTeam[$mb.Account] = $tName }
+            }
+            if ($members.Count -eq 1) { Write-Warning "Team '$tName' hat nur ein Mitglied - dort ist der Vergleich ein Personenvergleich." }
+
+            # Uebergaben in Teamsicht: fremd ist nur, wer ausserhalb des Teams gebucht hat.
+            if ($WithHandovers -and -not $Demo) {
+                $alleWi = @($members | ForEach-Object { $_.WorkItems })
+                $estIds = @(Select-BookedItems -Items $alleWi | Where-Object { $_.Original -gt 0 } | Select-Object -ExpandProperty Id -Unique)
+                Write-Host "  -> Revisionshistorie fuer $($estIds.Count) geschaetzte Aufgaben von '$tName'..." -ForegroundColor DarkGray
+                $konten = @($members | ForEach-Object { $_.Account } | Where-Object { $_ })
+                Add-HandoverInfo -Items $alleWi -Ownership (Get-ItemOwnership -Base $base -ApiVer $ApiVersion -Ids $estIds) -TeamAccounts $konten
+            }
+            $cmp += New-TeamMetrics -Name $tName -MemberData $members -MonthList $monthList -DoneStates $doneStates -FteHours $FteHours -WithMemberMetrics:$ShowMembers
+        }
+        $projLabel = if ($Demo) { 'Demo-Teamvergleich' } elseif ($Project) { $Project } else { 'Alle Projekte (Collection)' }
+        $berichtName = 'Teamvergleich'
+    } elseif ($Demo) {
+        Write-Host "[Vergleichsmodus]" -ForegroundColor Yellow
         # Drei statt zwei, damit der Demo-Lauf den Mehrpersonen-Pfad wirklich durchlaeuft.
         $demoLeute = @(
             @{ Name = 'Entwickler A (Teilzeit)'; Hours = 25; S1 = 111; S2 = 222 },
@@ -1029,6 +1245,7 @@ if ($wantCompare) {
         }
         $projLabel = 'Demo-Vergleich'
     } else {
+        Write-Host "[Vergleichsmodus]" -ForegroundColor Yellow
         if (-not $CollectionUrl) { throw "Bitte -CollectionUrl angeben (oder -Demo -Compare zum Ausprobieren)." }
         $base = $CollectionUrl.TrimEnd('/')
         $projLabel = if ($Project) { $Project } else { 'Alle Projekte (Collection)' }
@@ -1055,17 +1272,18 @@ if ($wantCompare) {
     $css = Get-ReportCss
     $bodyInner = Build-CompareBody $cmp $monthList $FteHours
     $namenTxt = (($cmp | ForEach-Object { "<b>$(Esc $_.Name)</b>" }) -join ' &middot; ')
-    $demoNote = if ($Demo) { "<div class='note'><b>Demo-Modus:</b> Beispieldaten zur Veranschaulichung. F&#252;r echte Zahlen ohne -Demo, mit -Developers, ausf&#252;hren.</div>" } else { "" }
+    $echtParam = if ($wantTeams) { '-Teams' } else { '-Developers' }
+    $demoNote = if ($Demo) { "<div class='note'><b>Demo-Modus:</b> Beispieldaten zur Veranschaulichung. F&#252;r echte Zahlen ohne -Demo, mit $echtParam, ausf&#252;hren.</div>" } else { "" }
     $html = @"
 <!DOCTYPE html>
 <html lang="de">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Entwicklervergleich $($projLabel)</title>
+<title>$berichtName $($projLabel)</title>
 <style>$css</style></head>
 <body>
 <div class="wrap">
   <header class="hero">
-    <h1>Entwicklervergleich</h1>
+    <h1>$berichtName</h1>
     <div class="meta">$namenTxt &nbsp;|&nbsp; Projekt: <b>$($projLabel)</b> &nbsp;|&nbsp; Zeitraum: <b>$periodTxt</b> ($Months Monate) &nbsp;|&nbsp; erstellt am $genDate</div>
   </header>
   $demoNote
@@ -1077,19 +1295,25 @@ if ($wantCompare) {
 "@
     if (-not $OutFile) {
         $stamp = (Get-Date).ToString('yyyy-MM-dd')
-        $OutFile = Join-Path (Get-Location) "Entwicklervergleich_$stamp.html"
+        $OutFile = Join-Path (Get-Location) "$($berichtName)_$stamp.html"
     }
     $html | Out-File -FilePath $OutFile -Encoding utf8
     Write-Host ""
-    Write-Host "Fertig! Vergleich gespeichert:" -ForegroundColor Green
+    Write-Host "Fertig! $berichtName gespeichert:" -ForegroundColor Green
     Write-Host "  $OutFile" -ForegroundColor White
     Write-Host ""
     Write-Host "Uebersicht:" -ForegroundColor Cyan
+    $spalte1 = if ($wantTeams) { 'Team' } else { 'Entwickler' }
     $breite = [math]::Max(12, (($cmp | ForEach-Object { $_.Name.Length } | Measure-Object -Maximum).Maximum))
-    Write-Host ("  {0} {1} {2} {3} {4}" -f 'Entwickler'.PadRight($breite), 'h/Wo'.PadLeft(5), 'erledigt'.PadLeft(9), 'Genauigk.'.PadLeft(10), 'Changesets'.PadLeft(11)) -ForegroundColor DarkGray
+    $kopfExtra = if ($wantTeams) { ' {0} {1}' -f 'Pers.'.PadLeft(5), 'VZAe'.PadLeft(5) } else { '' }
+    Write-Host ("  {0}{1} {2} {3} {4} {5}" -f $spalte1.PadRight($breite), $kopfExtra, 'h/Wo'.PadLeft(5), 'erledigt'.PadLeft(9), 'Genauigk.'.PadLeft(10), 'Changesets'.PadLeft(11)) -ForegroundColor DarkGray
     foreach ($m in $cmp) {
-        $zeile = "  {0} {1} {2} {3} {4}" -f $m.Name.PadRight($breite), ([string]$m.Hours).PadLeft(5), ([string]$m.DoneCount).PadLeft(9), ((fmt $m.Accuracy 0) + ' %').PadLeft(10), ([string]$m.CsTotal).PadLeft(11)
-        if ($m.Solo) { $zeile += "   allein $((fmt $m.Solo.Accuracy 0)) % (fremd $((fmt $m.Solo.ForeignHours 0)) h)" }
+        $extra = if ($wantTeams) { ' {0} {1}' -f ([string]$m.MemberCount).PadLeft(5), (fmt $m.Fte 1).PadLeft(5) } else { '' }
+        $zeile = "  {0}{1} {2} {3} {4} {5}" -f $m.Name.PadRight($breite), $extra, (fmt $m.Hours 0).PadLeft(5), ([string]$m.DoneCount).PadLeft(9), ((fmt $m.Accuracy 0) + ' %').PadLeft(10), ([string]$m.CsTotal).PadLeft(11)
+        if ($m.Solo) {
+            $soloTxt = if ($wantTeams) { 'nur im Team' } else { 'allein' }
+            $zeile += "   $soloTxt $((fmt $m.Solo.Accuracy 0)) % (fremd $((fmt $m.Solo.ForeignHours 0)) h)"
+        }
         Write-Host $zeile
     }
     if ($Open) { Start-Process $OutFile }

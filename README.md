@@ -80,6 +80,51 @@ Jede weitere Person kostet einen vollständigen Datenabruf – bei `-WithHandove
 zusätzlich einen Request je geschätzter Aufgabe. Bei mehr als vier Personen lohnt es
 sich, den Zeitraum über `-Months` klein zu halten.
 
+## Teams vergleichen
+
+`-Teams` vergleicht Teams statt Personen. Jedes Team nennt seine Mitglieder im selben
+Format wie `-Developers`:
+
+```powershell
+.\TfsPersonalReport.ps1 -CollectionUrl "http://tfs-server:8080/tfs/DefaultCollection" -Open -Teams @(
+  @{ Name='Classic'; Members=@(
+      @{ Name='Person A'; AssignedTo='Vorname Nachname';  Tfvc='DOMAIN\usera'; Hours=40 },
+      @{ Name='Person B'; AssignedTo='Vorname Nachname2'; Tfvc='DOMAIN\userb'; Hours=25 } ) },
+  @{ Name='Web'; Members=@(
+      @{ Name='Person C'; AssignedTo='Vorname Nachname3'; Tfvc='DOMAIN\userc'; Hours=40 },
+      @{ Name='Person D'; AssignedTo='Vorname Nachname4'; Tfvc='DOMAIN\userd'; Hours=40 },
+      @{ Name='Person E'; AssignedTo='Vorname Nachname5'; Tfvc='DOMAIN\usere'; Hours=30 } ) }
+)
+```
+
+Probelauf ohne TFS-Zugang – im Demo-Modus genügen Teamnamen, die Mitglieder werden erzeugt:
+
+```powershell
+.\TfsPersonalReport.ps1 -Demo -Teams 'Classic','Web','Support' -Open
+```
+
+**Wie gerechnet wird:**
+
+- **Teamwerte sind Summen, keine Mittelwerte.** Das Skript führt Vorgänge und Changesets
+  aller Mitglieder zusammen und rechnet jede Kennzahl daraus. Die Schätzgenauigkeit eines
+  Teams ist Summe-Ist durch Summe-Plan – nicht der Durchschnitt der Quoten seiner
+  Mitglieder, der kleine und große Aufgabenmengen gleich gewichten würde. Projekte zählen
+  als Vereinigungsmenge: Zwei Mitglieder im selben Kundenprojekt ergeben ein Projekt.
+- **Normiert wird je Vollzeitstelle.** Aufgaben, Planvolumen, Changesets und Dateien stehen
+  je Vollzeitäquivalent (Teamstunden ÷ `-FteHours`), sonst hätte das größere Team
+  automatisch die besseren Zahlen. Der absolute Teamwert steht klein darunter.
+- **Übergaben innerhalb eines Teams verzerren nichts** – die Stunden gehören dem Team so
+  oder so. Mit `-WithHandovers` gilt deshalb nur als fremd, was jemand *außerhalb* des
+  Teams gebucht hat. Dafür muss bei jedem Mitglied `Tfvc` mit dem Domänenkonto gesetzt
+  sein; die Revisionshistorie führt Konten, keine Anzeigenamen.
+
+**Personenwerte bleiben standardmäßig verborgen.** Der Bericht zeigt je Team nur die
+Zusammensetzung (Namen und Wochenstunden) – ohne sie ließe sich der Vergleich nicht
+nachvollziehen. Leistungswerte je Person erscheinen erst mit `-ShowMembers`.
+
+Das Skript warnt, wenn jemand in zwei Teams steht (seine Arbeit zählte doppelt) und
+wenn ein Team nur ein Mitglied hat (dort ist der Vergleich ein Personenvergleich).
+
 ## Parameter (Auswahl)
 
 | Parameter | Bedeutung | Standard |
@@ -90,7 +135,9 @@ sich, den Zeitraum über `-Months` klein zu halten.
 | `-Credential` | `PSCredential` für Basic-Auth (Benutzer:Passwort) | – |
 | `-Pat` | Personal Access Token (Alternative zu Credential) | – |
 | `-TfvcAuthor` | TFVC-Autor für Einzel-Report | aktueller Windows-Benutzer |
-| `-Developers` | Liste von 2 Entwicklern → Vergleichsmodus | – |
+| `-Developers` | Liste von Entwicklern (ab zwei) → Personenvergleich | – |
+| `-Teams` | Liste von Teams mit Mitgliedern → Teamvergleich (siehe unten) | – |
+| `-ShowMembers` | Teamvergleich: Leistungswerte je Mitglied zusätzlich ausweisen | aus |
 | `-FteHours` | Vollzeit-Referenz für die Normierung | `40` |
 | `-ApiVersion` | REST-API-Version | `5.0` |
 | `-IncludeChangesetFiles` | zählt geänderte Dateien je Changeset (langsamer) | aus |
