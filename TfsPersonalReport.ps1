@@ -242,7 +242,10 @@ function Get-WorkItemData {
         Write-Host "  -> WIQL-Abfrage (gesamte Collection)..." -ForegroundColor DarkGray
     }
     $res = Invoke-Tfs -Url $wiqlUrl -Method POST -Body @{ query = $wiql }
-    $ids = @($res.workItems.id)
+    # NICHT @($res.workItems.id): Bei null Treffern macht PS 5.1 daraus @($null) mit Count 1,
+    # die Leer-Pruefung greift nicht und der Folgeaufruf geht mit leerem ids= an den Server
+    # ("A value is required but was not present in the request").
+    $ids = @(@($res.workItems) | ForEach-Object { $_.id } | Where-Object { $null -ne $_ })
     Write-Host "     $($ids.Count) Aufgaben gefunden." -ForegroundColor DarkGray
     if ($ids.Count -eq 0) { return @() }
 
