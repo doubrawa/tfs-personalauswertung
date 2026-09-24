@@ -5,8 +5,8 @@ aufbereiteten **HTML-Report** als Leistungsüberblick – ideal z. B. zur Vorber
 auf ein Personalgespräch. Reines PowerShell, keine Installation, keine externen
 Abhängigkeiten; die Diagramme sind Inline-SVG (funktioniert offline, druckbar als PDF).
 
-Zusätzlich gibt es einen **Vergleichsmodus für zwei Entwickler** mit fairer
-Normierung auf Vollzeit (Teilzeit/Vollzeit vergleichbar).
+Zusätzlich gibt es einen **Vergleichsmodus für Entwickler und Teams** mit fairer
+Normierung auf Vollzeit (Teilzeit/Vollzeit, kleine/große Teams vergleichbar).
 
 > Hinweis: Die generierten HTML-Reports enthalten echte Projekt-/Personendaten und
 > gehören **nicht** ins Repository (siehe `.gitignore`).
@@ -166,6 +166,53 @@ Die Kapazität sollte sich nach der **Aufgabe einer Person** richten, nicht nach
 Buchungsverhalten. Wer „nur zählt, wer bucht", nimmt schwache Werte aus dem Nenner und
 lässt jedes Team effizient aussehen.
 
+**Sprintbaum und Historie:** Mit `SprintPath` (z. B. `'Teams\Enigma'`) je Team und dem
+Schalter `-WithHistory` kommen Sprint-Verlässlichkeit, wiedereröffnete Aufgaben und die
+Prüfung dazu, wo die Arbeit eines Teams liegt (siehe nächster Abschnitt):
+
+```powershell
+@{ Name='Enigma'; SprintPath='Teams\Enigma'; Members=@( ... ) }
+```
+
+`Teamvergleich_starten.ps1` baut den Aufruf aus einer lokalen `Teamvergleich.config.json`
+(Namen, Rollen, Stunden, Sprintpfade – deshalb von Git ausgeschlossen).
+
+## Kennzahlen für einen fairen Vergleich
+
+Der Vergleich zeigt nicht nur Leistung, sondern auch, **wie belastbar** jede Spalte ist.
+Die Tabelle ist in Gruppen geteilt; **grün** markiert den günstigsten Wert, **gelb** eine
+dünne Datengrundlage, „–" heißt nicht erhoben. Unter der Tabelle erklärt eine Lesehilfe jede
+Zeile.
+
+| Kennzahl | Wie gerechnet | Warum |
+|---|---|---|
+| **Abdeckung der Arbeitszeit** | gebuchte Stunden erledigter Aufgaben ÷ Arbeitszeit im Zeitraum (Wochenstunden, `-WorkDaysPerYear` Arbeitstage, Standard 223) | Zeigt, wie viel der Arbeit die übrigen Kennzahlen überhaupt sehen. Gelb unter 25 %. |
+| **Planvolumen nach Aktivität** | Schätzsumme erledigter Aufgaben, aufgeteilt nach dem Feld *Aktivität* (Entwicklung, Test, Anforderungen/Bereitstellung, ohne Aktivität) | Ordnet die **Arbeit** ein statt der Person: Anforderungsarbeit steht nicht gegen Entwicklungsleistung. |
+| **Schätzgenauigkeit** | Ist ÷ Plan über **erledigte Aufgaben mit Plan und Ist** | Offene und ungebuchte Aufgaben drückten die Quote sonst nach unten. |
+| **Sprint-Verlässlichkeit** | Anteil der Aufgaben, die am Ende des ersten Sprinttags im Sprint lagen und am Ende des letzten erledigt waren | Planbarkeit des Teams; alle Aufgaben im Sprint, gleich wer sie bearbeitet. |
+| **Im Sprint nachgeschoben** | Anteil der Aufgaben am Sprintende, die erst während des Sprints dazukamen | Wie stabil die Planung ist. |
+| **Arbeit in eigenen Sprints** | Anteil der gebuchten Stunden im Sprintbaum des eigenen Teams | Prüft die Zuordnung über die Personen (Teamwechsel, Aushilfe). |
+| **Sprintarbeit Nicht-Gezählter** | Anteil der Stunden in den Teamsprints, die Personen außerhalb der Kapazität gebucht haben | Macht sichtbar, was Product Owner, Consultants oder andere Teams beitragen. |
+| **Wiedereröffnete Aufgaben** | erledigte Aufgaben, die im Zeitraum aus „erledigt" zurück in Arbeit gingen | Qualitätssignal – mit Vorbehalt, wenn Nacharbeit als neuer Fehler angelegt wird. |
+| **Offene Aufgaben, Medianalter** | heute offen und im Zeitraum bearbeitet; Alter seit Anlage | Wie lange Aufgaben offen mitlaufen. Unberührte Altbestände (etwa Hunderte offene Aufgaben aus einem Testprojekt von 2009) bleiben bewusst außen vor. |
+| **Datenpflege** | Anteil erledigter Aufgaben mit Buchung, mit Schätzung, mit Aktivität | Lücken drücken die Leistungswerte, ohne dass weniger gearbeitet wurde. Gelb unter 50 %. |
+
+Dazu zwei Abschnitte: **„Wofür die gebuchte Zeit verwendet wurde"** (Anteile der Aktivitäten
+je Team als gestapelter Balken) und **„Verlauf je Quartal"** (Planvolumen je Vollzeitstelle und
+Monat, Schätzgenauigkeit, Abdeckung, Sprint-Verlässlichkeit – angebrochene Quartale je Monat
+gerechnet und mit * markiert).
+
+**Erledigt** heißt: im Zeitraum abgeschlossen. Die Abfrage läuft über das Änderungsdatum; eine
+vor Jahren geschlossene Aufgabe, die jemand nachträglich verschoben hat, zählt nicht mit.
+Aufgaben im Zustand *Entfernt/Removed* sind weder erledigt noch offen.
+
+**Historie (`-WithHistory`):** Wiedereröffnungen und Sprintstände brauchen die
+Revisionshistorie. Das Skript holt sie in **einem Durchgang** über die Reporting-API
+(`_apis/wit/reporting/workitemrevisions`, rund 1000 Revisionen je Request, jede mit vollem
+Feldstand) statt einer Anfrage je Aufgabe – ohne `-Project` über die ganze Collection, Richtwert
+120.000 Revisionen in gut zwei Minuten. Den Sprint-Zeitplan liefert der Iterationsbaum des
+Projekts (`classificationnodes/iterations`, Start- und Enddatum je Sprint).
+
 ## Parameter (Auswahl)
 
 | Parameter | Bedeutung | Standard |
@@ -183,6 +230,8 @@ lässt jedes Team effizient aussehen.
 | `-ApiVersion` | REST-API-Version | `5.0` |
 | `-IncludeChangesetFiles` | zählt geänderte Dateien je Changeset (langsamer) | aus |
 | `-WithHandovers` | rechnet übernommene Aufgaben heraus (siehe unten, deutlich langsamer) | aus |
+| `-WithHistory` | Vergleich: Revisionshistorie für Wiedereröffnungen und Sprint-Verlässlichkeit | aus |
+| `-WorkDaysPerYear` | Arbeitstage je Jahr nach Urlaub und Feiertagen (Grundlage der Abdeckung) | `223` |
 | `-BookedType` | Vorgangsart, auf die Zeit gebucht wird (siehe unten) | `Aufgabe` |
 | `-AllTypes` | schaltet den Typfilter ab – zählt alle Vorgangsarten | aus |
 | `-SkipCertCheck` | ignoriert Zertifikatsfehler (selbstsigniertes HTTPS) | aus |
@@ -254,7 +303,8 @@ Richtung auf.
 - **ExecutionPolicy:** `powershell -ExecutionPolicy Bypass -File .\TfsPersonalReport.ps1 -Demo -Open`
 - **Alte Server / API-Fehler:** `-ApiVersion` senken (TFS 2015 → `2.0`, 2017 → `3.0`, 2018 → `4.1`, DevOps Server 2019+ → `5.0`).
 - **HTTPS-Zertifikat:** `-SkipCertCheck`.
-- **Deutsche Status:** „Geschlossen/Erledigt/Behoben/Abgeschlossen/Fertig" werden erkannt; weitere bei Bedarf in `$doneStates` ergänzen.
+- **Deutsche Status:** „Geschlossen/Erledigt/Behoben/Abgeschlossen/Fertig" gelten als erledigt, „Entfernt/Removed" als verworfen; weitere bei Bedarf in `$script:DoneStates` bzw. `$script:RemovedStates` ergänzen.
+- **Aktivitäten:** Deutsche und englische Werte der Standardvorlagen werden gruppiert (`$script:ActivityGroups`); unbekannte Werte erscheinen als „Sonstige".
 - **Changesets leer:** `-TfvcAuthor` exakt auf die TFVC-Kennung (`DOMAIN\konto`) setzen.
 
 ## Web-Oberfläche (Browser)

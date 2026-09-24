@@ -58,6 +58,18 @@
     Kostet einen API-Aufruf je geschaetzter Aufgabe (Richtwert: 500 Aufgaben
     rund 8 Minuten), deshalb optional.
 
+.PARAMETER WithHistory
+    Vergleichsmodus: holt die Revisionshistorie aller Aufgaben des Zeitraums in einem
+    Durchgang ueber die Reporting-API (rund 1000 Revisionen je Request). Daraus entstehen
+    der Anteil wiedereroeffneter Aufgaben und - bei Teams mit SprintPath - die
+    Sprint-Verlaesslichkeit. Ohne -Project laeuft der Durchgang ueber die ganze Collection
+    (Richtwert: 120.000 Revisionen rund 2 1/2 Minuten).
+
+.PARAMETER WorkDaysPerYear
+    Arbeitstage je Jahr nach Urlaub und Feiertagen, Grundlage der Kapazitaet fuer die
+    Abdeckung (gebuchte Stunden im Verhaeltnis zur Arbeitszeit). Standard 223 =
+    261 Wochentage - 10 Feiertage - 28 Urlaubstage. Krankheit ist nicht abgezogen.
+
 .PARAMETER SkipCertCheck
     Ignoriert Zertifikatsfehler (selbstsigniertes HTTPS im Firmennetz).
 
@@ -101,6 +113,8 @@ param(
     [string]$OutFile,
     [switch]$IncludeChangesetFiles,
     [switch]$WithHandovers,
+    [switch]$WithHistory,
+    [double]$WorkDaysPerYear = 223,
     [string]$BookedType = 'Aufgabe',
     [switch]$AllTypes,
     [switch]$SkipCertCheck,
@@ -119,8 +133,43 @@ $inv  = [System.Globalization.CultureInfo]::InvariantCulture  # fuer SVG-Koordin
 # -BookedType benennt den Typ um, falls eine Collection ihn anders nennt (z.B. 'Task').
 $script:BookedTypeName = $BookedType
 $script:CountAllTypes  = [bool]$AllTypes
+$script:DoneStates     = @('Closed','Done','Resolved','Completed','Geschlossen','Erledigt','Behoben','Abgeschlossen','Fertig')
 # Verworfene Vorgaenge: weder erledigt noch offen.
 $script:RemovedStates  = @('Removed','Entfernt')
+
+# Aktivitaet einer Aufgabe (Feld Microsoft.VSTS.Common.Activity), zu wenigen Gruppen zusammengefasst.
+# Sie klassifiziert die ARBEIT statt der Person: Anforderungsarbeit eines Consultants steht dann nicht
+# gegen die Entwicklungsleistung eines anderen Teams. Deutsche und englische Werte der Standard-
+# vorlagen; unbekannte Werte landen unter 'Sonstige', leere unter 'ohne Aktivitaet'.
+$script:ActivityGroups = [ordered]@{
+    'Entwicklung'                  = @('Entwicklung','Entwurf','Development','Design')
+    'Test'                         = @('Test','Testing')
+    'Anforderungen/Bereitstellung' = @('Anforderungen','Bereitstellung','Dokumentation','Requirements','Deployment','Documentation')
+}
+$script:ActivityOther  = 'Sonstige'
+$script:ActivityNone   = 'ohne Aktivit&#228;t'
+$script:ActivityColors = @{
+    'Entwicklung' = '#2563eb'; 'Test' = '#0d9488'; 'Anforderungen/Bereitstellung' = '#ea580c'
+    'Sonstige' = '#a855f7'; 'ohne Aktivit&#228;t' = '#cbd5e1'
+}
+
+function Get-ActivityGroup {
+    param([string]$Activity)
+    if ([string]::IsNullOrWhiteSpace($Activity)) { return $script:ActivityNone }
+    $a = $Activity.Trim()
+    foreach ($g in $script:ActivityGroups.Keys) { if ($script:ActivityGroups[$g] -contains $a) { return $g } }
+    return $script:ActivityOther
+}
+
+function Get-ActivityGroupNames {
+    return @(@($script:ActivityGroups.Keys) + @($script:ActivityOther, $script:ActivityNone))
+}
+
+# Schwellen, unter denen eine Zelle gelb wird: Dort stehen die uebrigen Kennzahlen auf duenner Grundlage.
+$script:CoverageWarnPct    = 25
+$script:DataQualityWarnPct = 50
+# Ab diesem Alter gilt eine offene Aufgabe als liegen geblieben.
+$script:OpenAgeDays        = 90
 
 function Select-BookedItems {
     param($Items)
@@ -138,10 +187,11 @@ function Select-BookedItems {
 }
 
 function Get-TypeScopeNote {
+    # Liefert HTML (Umlaute als Entitaeten - der Quelltext bleibt ASCII, siehe Teamvergleich_starten.ps1).
     if ($script:CountAllTypes) {
-        return 'Alle Vorgangsarten gezaehlt (-AllTypes). Achtung: Aufwaende von Elternvorgaengen und ihren Unteraufgaben werden dabei doppelt gezaehlt.'
+        return 'Alle Vorgangsarten gez&auml;hlt (-AllTypes). Achtung: Aufw&auml;nde von Elternvorg&auml;ngen und ihren Unteraufgaben werden dabei doppelt gez&auml;hlt.'
     }
-    return "Aufwandskennzahlen zaehlen nur Vorgaenge vom Typ '$($script:BookedTypeName)'. Elternvorgaenge tragen nur die hochgerechnete Summe ihrer Unteraufgaben und wuerden doppelt zaehlen."
+    return "Aufwandskennzahlen z&auml;hlen nur Vorg&auml;nge vom Typ &bdquo;$(Esc $script:BookedTypeName)&ldquo;. Elternvorg&auml;nge wie User Storys tragen nur die hochgerechnete Summe ihrer Unteraufgaben und w&uuml;rden doppelt z&auml;hlen."
 }
 
 # ---------------------------------------------------------------------------
@@ -158,7 +208,24 @@ function Format-Metric {
     if ($Type -eq 'int') { return [string][int][math]::Round($Value) }
     elseif ($Type -eq 'h') { return "$(fmt $Value 0) h" }
     elseif ($Type -eq 'dec') { return (fmt $Value 1) }
+    elseif ($Type -eq 'd') { return "$(fmt $Value 0) Tage" }
     else { return "$(fmt $Value 0) %" }
+}
+
+function Get-MedianValue {
+    param([double[]]$Values)
+    $s = @($Values | Sort-Object)
+    if ($s.Count -eq 0) { return 0 }
+    $mitte = [int][math]::Floor($s.Count / 2)
+    if ($s.Count % 2) { return $s[$mitte] }
+    return ($s[$mitte - 1] + $s[$mitte]) / 2
+}
+
+function Get-Pct {
+    <#  Anteil in Prozent; ohne Grundmenge $null, damit die Tabelle "-" zeigt statt einer 0.  #>
+    param([double]$Part, [double]$Whole)
+    if ($Whole -le 0) { return $null }
+    return 100 * $Part / $Whole
 }
 
 function Esc {
@@ -181,6 +248,45 @@ function Get-MonthList {
     return $list
 }
 
+function Get-QuarterKey {
+    param([datetime]$Date)
+    return "$($Date.Year)-Q$([int][math]::Ceiling($Date.Month / 3))"
+}
+
+function Get-QuarterList {
+    <#
+      Quartale des Zeitraums mit den Indizes ihrer Monate in der Monatsliste und der Zahl der Monate
+      darin. Der laufende Monat zaehlt anteilig nach verstrichenen Tagen, damit ein angebrochenes Quartal
+      je Monat vergleichbar bleibt. Unvollstaendige Quartale tragen ein * im Label.
+    #>
+    param($MonthList)
+    $heute = Get-Date
+    $liste = New-Object System.Collections.Generic.List[object]
+    $i = 0
+    foreach ($mo in @($MonthList)) {
+        $d = [datetime]::ParseExact($mo.Key, 'yyyy-MM', $inv)
+        $key = Get-QuarterKey $d
+        $anteil = if ($d.Year -eq $heute.Year -and $d.Month -eq $heute.Month) { $heute.Day / [datetime]::DaysInMonth($d.Year, $d.Month) } else { 1.0 }
+        $letzte = if ($liste.Count -gt 0) { $liste[$liste.Count - 1] } else { $null }
+        if (-not $letzte -or $letzte.Key -ne $key) {
+            $letzte = [pscustomobject]@{
+                Key = $key; Label = "Q$([int][math]::Ceiling($d.Month / 3)) $($d.ToString('yy'))"
+                Indizes = New-Object System.Collections.Generic.List[int]; Monate = 0.0; Voll = $true
+            }
+            $liste.Add($letzte)
+        }
+        $letzte.Indizes.Add($i)
+        $letzte.Monate += $anteil
+        if ($anteil -lt 1) { $letzte.Voll = $false }
+        $i++
+    }
+    foreach ($q in $liste) {
+        if ($q.Indizes.Count -lt 3) { $q.Voll = $false }
+        if (-not $q.Voll) { $q.Label += '*' }
+    }
+    return $liste.ToArray()
+}
+
 # ---------------------------------------------------------------------------
 # TFS REST-Aufruf
 # ---------------------------------------------------------------------------
@@ -189,7 +295,9 @@ function Invoke-Tfs {
     param(
         [string]$Url,
         [string]$Method = 'GET',
-        $Body
+        $Body,
+        # Antwort ausdruecklich als UTF-8 lesen - fuer Endpunkte ohne charset-Angabe (siehe unten)
+        [switch]$ForceUtf8
     )
     # Leerzeichen in Collection-/Projektnamen URL-sicher machen
     $Url = $Url -replace ' ', '%20'
@@ -221,6 +329,15 @@ function Invoke-Tfs {
         $params['ContentType'] = 'application/json; charset=utf-8'
         $params['Body'] = [System.Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 6))
     }
+    if ($ForceUtf8) {
+        # Die Reporting-API antwortet mit "application/json; api-version=3.0" ohne charset. PS 5.1
+        # dekodiert das als ISO-8859-1 und macht aus einem Sprint "Daenemark" (mit echtem ae) "DÃ¤nemark" -
+        # der Pfad passt dann zu keinem Sprint mehr. Deshalb die Rohbytes selbst als UTF-8 lesen.
+        # Ohne Fortschrittsanzeige: Sie macht Invoke-WebRequest in PS 5.1 um ein Vielfaches langsamer.
+        $ProgressPreference = 'SilentlyContinue'
+        $antwort = Invoke-WebRequest @params -UseBasicParsing
+        return ([System.Text.Encoding]::UTF8.GetString($antwort.RawContentStream.ToArray()) | ConvertFrom-Json)
+    }
     return Invoke-RestMethod @params
 }
 
@@ -233,6 +350,9 @@ function Get-WorkItemData {
 
     # @Me unquoted; konkrete Person in Hochkommas (Anzeigename oder DOMAIN\konto)
     $cond = if (-not $AssignedTo -or $AssignedTo -eq '@Me') { '@Me' } else { "'" + ($AssignedTo -replace "'", "''") + "'" }
+    # Bewusst nur Vorgaenge, die im Zeitraum geaendert wurden - auch bei den offenen. Unberuehrt offene
+    # Altbestaende gehoeren nicht zur Arbeit des Jahres: In der Collection liegen z.B. Hunderte offene
+    # Aufgaben von 2009 in einem alten Testprojekt bei einer einzigen Person (geprueft 24.9.2026).
     $wiql = "SELECT [System.Id] FROM WorkItems " +
             "WHERE [System.AssignedTo] = $cond AND [System.ChangedDate] >= @Today - $Days " +
             "ORDER BY [System.ChangedDate] DESC"
@@ -264,6 +384,7 @@ function Get-WorkItemData {
         'Microsoft.VSTS.Common.ClosedDate',
         'Microsoft.VSTS.Common.ResolvedDate',
         'Microsoft.VSTS.Common.StateChangeDate',
+        'Microsoft.VSTS.Common.Activity',
         'System.TeamProject','System.IterationPath','System.AreaPath'
     ) -join ','
 
@@ -290,6 +411,7 @@ function Get-WorkItemData {
                 Completed = [double]($f.'Microsoft.VSTS.Scheduling.CompletedWork')
                 Remaining = [double]($f.'Microsoft.VSTS.Scheduling.RemainingWork')
                 Priority  = $f.'Microsoft.VSTS.Common.Priority'
+                Activity  = [string]$f.'Microsoft.VSTS.Common.Activity'
                 Project   = $f.'System.TeamProject'
                 Iteration = $f.'System.IterationPath'
                 Area      = $f.'System.AreaPath'
@@ -440,6 +562,262 @@ function Get-SoloStats {
 }
 
 # ---------------------------------------------------------------------------
+# Daten laden: Historie aller Aufgaben (Reporting-API) und Sprint-Zeitplan
+# ---------------------------------------------------------------------------
+
+function Get-TaskRevisions {
+    <#
+      Alle Revisionen von Vorgaengen des gebuchten Typs seit einem Stichtag, in EINEM Durchgang ueber
+      die Reporting-API (_apis/wit/reporting/workitemrevisions, rund 1000 je Request). Anders als die
+      updates-Schnittstelle traegt jede Revision den vollstaendigen Feldstand - daraus laesst sich fuer
+      jeden Zeitpunkt ablesen, in welchem Sprint und Zustand eine Aufgabe war.
+
+      Rueckgabe: Hashtable Id -> nach Revision sortiertes Array von
+                 @{ Rev; Changed; State; Iteration; Account; Original; Completed }
+    #>
+    param([string]$Base, [string]$Proj, [datetime]$From, [string]$ApiVer)
+    $felder = @('System.Id','System.Rev','System.State','System.IterationPath','System.ChangedDate','System.AssignedTo',
+                'Microsoft.VSTS.Scheduling.OriginalEstimate','Microsoft.VSTS.Scheduling.CompletedWork') -join ','
+    $typ    = [uri]::EscapeDataString($script:BookedTypeName)
+    $start  = $From.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", $inv)
+    $wurzel = if ($Proj) { "$Base/$Proj" } else { $Base }
+    $url    = "$wurzel/_apis/wit/reporting/workitemrevisions?fields=$felder&types=$typ&startDateTime=$start&api-version=$ApiVer"
+    $bereich = if ($Proj) { "Projekt '$Proj'" } else { 'gesamte Collection' }
+    Write-Host "  -> Revisionshistorie aller Aufgaben seit $($From.ToString('dd.MM.yyyy')) ($bereich)..." -ForegroundColor DarkGray
+    $map = @{}
+    $unsortiert = @{}
+    $seiten = 0; $anzahl = 0
+    while ($url) {
+        $r = Invoke-Tfs -Url $url -ForceUtf8
+        $seiten++
+        foreach ($v in @($r.values)) {
+            $f = $v.fields
+            if (-not $f -or -not $f.'System.ChangedDate') { continue }
+            $id = [int]$v.id
+            $liste = $map[$id]
+            if ($null -eq $liste) { $liste = New-Object System.Collections.Generic.List[object]; $map[$id] = $liste }
+            $rev = [int]$v.rev
+            if ($liste.Count -gt 0 -and $liste[$liste.Count - 1].Rev -gt $rev) { $unsortiert[$id] = $true }
+            $liste.Add([pscustomobject]@{
+                Rev       = $rev
+                Changed   = [datetime]$f.'System.ChangedDate'
+                State     = [string]$f.'System.State'
+                Iteration = [string]$f.'System.IterationPath'
+                Account   = Get-AccountName ([string]$f.'System.AssignedTo')
+                Original  = [double]$f.'Microsoft.VSTS.Scheduling.OriginalEstimate'
+                Completed = [double]$f.'Microsoft.VSTS.Scheduling.CompletedWork'
+            })
+            $anzahl++
+        }
+        if ($seiten % 10 -eq 0) { Write-Host ("     {0} Revisionen ..." -f $anzahl) -ForegroundColor DarkGray }
+        $url = if ($r.isLastBatch -or -not $r.nextLink) { $null } else { [string]$r.nextLink }
+    }
+    # Die API liefert nach Aenderungszeit, die Revisionen eines Vorgangs kommen also fast immer schon
+    # in Reihenfolge. Nur die Ausnahmen sortieren - Sort-Object auf jeder der Listen kostete Sekunden.
+    $ergebnis = @{}
+    foreach ($id in $map.Keys) {
+        $ergebnis[$id] = if ($unsortiert.ContainsKey($id)) { @($map[$id] | Sort-Object Rev) } else { $map[$id].ToArray() }
+    }
+    Write-Host "     $anzahl Revisionen von $($ergebnis.Count) Aufgaben geladen." -ForegroundColor DarkGray
+    return $ergebnis
+}
+
+function Get-ReopenedIds {
+    <#
+      Aufgaben, die im Zeitraum aus einem erledigten Zustand wieder geoeffnet wurden. Ein Wechsel nach
+      "Entfernt" zaehlt nicht - verworfen ist nicht nachgebessert.
+    #>
+    param([hashtable]$Revisions, [datetime]$From)
+    $set = @{}
+    foreach ($id in $Revisions.Keys) {
+        $vorher = $null
+        foreach ($r in $Revisions[$id]) {
+            if ($vorher -and $r.Changed -ge $From -and
+                $script:DoneStates -contains $vorher.State -and
+                $script:DoneStates -notcontains $r.State -and $script:RemovedStates -notcontains $r.State) {
+                $set[[int]$id] = $true
+                break
+            }
+            $vorher = $r
+        }
+    }
+    return $set
+}
+
+function Get-IterationSchedule {
+    <#  Iterationen eines Projekts mit Start- und Enddatum, als flache Liste mit vollem Pfad (Projekt\Team\Sprint).  #>
+    param([string]$Base, [string]$Proj, [string]$ApiVer)
+    Write-Host "  -> Sprint-Zeitplan des Projekts '$Proj'..." -ForegroundColor DarkGray
+    $wurzel = Invoke-Tfs -Url ("$Base/$Proj/_apis/wit/classificationnodes/iterations?" + '$depth=10' + "&api-version=$ApiVer")
+    $liste = New-Object System.Collections.Generic.List[object]
+    $offen = New-Object System.Collections.Generic.Stack[object]
+    $offen.Push(@($wurzel, [string]$wurzel.name))
+    while ($offen.Count -gt 0) {
+        $e = $offen.Pop()
+        $knoten = $e[0]; $pfad = [string]$e[1]
+        $att = $knoten.attributes
+        if ($att -and $att.startDate -and $att.finishDate) {
+            $liste.Add([pscustomobject]@{
+                Path = $pfad; Name = [string]$knoten.name
+                Start = ([datetime]$att.startDate).Date; Finish = ([datetime]$att.finishDate).Date
+            })
+        }
+        foreach ($k in @($knoten.children)) { if ($k) { $offen.Push(@($k, "$pfad\$($k.name)")) } }
+    }
+    return $liste.ToArray()
+}
+
+function Get-IterationIndex {
+    <#  Sprintpfad (klein geschrieben) -> Ids der Aufgaben, die je darin lagen. Spart je Team den Lauf ueber alle Aufgaben.  #>
+    param([hashtable]$Revisions)
+    $index = @{}
+    foreach ($id in $Revisions.Keys) {
+        $gesehen = @{}
+        foreach ($r in $Revisions[$id]) {
+            $p = $r.Iteration.ToLower()
+            if ($gesehen.ContainsKey($p)) { continue }
+            $gesehen[$p] = $true
+            if (-not $index.ContainsKey($p)) { $index[$p] = New-Object System.Collections.Generic.List[int] }
+            $index[$p].Add([int]$id)
+        }
+    }
+    return $index
+}
+
+function Get-RevisionAt {
+    <#  Stand eines Vorgangs zu einem Zeitpunkt: die letzte Revision davor, sonst $null.  #>
+    param($Revisions, [datetime]$At)
+    $treffer = $null
+    foreach ($r in $Revisions) { if ($r.Changed -le $At) { $treffer = $r } else { break } }
+    return $treffer
+}
+
+function ConvertTo-SprintSummary {
+    <#  Fasst Sprintergebnisse eines Teams zusammen - aus Summen, nicht aus Mittelwerten je Sprint.  #>
+    param([object[]]$Sprints)
+    $liste = @($Sprints | Where-Object { $_ -and ($_.Zugesagt + $_.AmEnde) -gt 0 } | Sort-Object Finish)
+    if ($liste.Count -eq 0) { return $null }
+    $zu = [double](($liste | Measure-Object Zugesagt -Sum).Sum)
+    $er = [double](($liste | Measure-Object Erledigt -Sum).Sum)
+    $am = [double](($liste | Measure-Object AmEnde -Sum).Sum)
+    $na = [double](($liste | Measure-Object Nachgeschoben -Sum).Sum)
+    return [pscustomobject]@{
+        Sprints = $liste; Count = $liste.Count
+        Committed = $zu; Completed = $er; AtEnd = $am; Added = $na
+        Reliability = (Get-Pct $er $zu)
+        AddedPct    = (Get-Pct $na $am)
+    }
+}
+
+function Get-SprintStats {
+    <#
+      Sprint-Verlaesslichkeit eines Teams: Welcher Anteil der Aufgaben, die am Ende des ersten Sprinttags
+      im Sprint lagen, war am Ende des letzten Sprinttags erledigt? Dazu, wie viele Aufgaben erst waehrend
+      des Sprints hinzukamen. Gezaehlt werden alle Aufgaben im Sprint, gleich wer sie bearbeitet - die
+      Planung gehoert dem Team. Am Sprintende entfernte Aufgaben zaehlen weder als zugesagt noch als verfehlt.
+    #>
+    # HistoryFrom: Beginn der geladenen Historie (siehe Get-TaskRevisions)
+    param([hashtable]$Revisions, [hashtable]$Index, $Schedule, [string]$SprintPath, [datetime]$From, [datetime]$To,
+          [datetime]$HistoryFrom = [datetime]::MinValue)
+    $praefix = $SprintPath.TrimEnd('\') + '\'
+    $jePfad = @{}
+    foreach ($s in @($Schedule)) {
+        if (-not $s.Path.StartsWith($praefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        # Nur Sprints, die im Zeitraum zu Ende gegangen sind
+        if ($s.Finish -lt $From.Date -or $s.Finish -ge $To.Date) { continue }
+        $jePfad[$s.Path.ToLower()] = [pscustomobject]@{
+            Name = $s.Name; Finish = $s.Finish
+            Commit = $s.Start.AddDays(1); Ende = $s.Finish.AddDays(1)
+            Zugesagt = 0; Erledigt = 0; Nachgeschoben = 0; AmEnde = 0
+        }
+    }
+    foreach ($p in $jePfad.Keys) {
+        if (-not $Index.ContainsKey($p)) { continue }
+        $e = $jePfad[$p]
+        foreach ($id in $Index[$p]) {
+            $revs = $Revisions[$id]
+            $beiEnde = Get-RevisionAt $revs $e.Ende
+            if (-not $beiEnde -or $script:RemovedStates -contains $beiEnde.State) { continue }
+            $beiStart = Get-RevisionAt $revs $e.Commit
+            # Keine geladene Revision vor dem Sprintstart, die Aufgabe ist aber aelter: Ihre letzte Aenderung
+            # davor liegt vor Beginn der Historie. Wer eine Aufgabe einplant, aendert sie - lag der Sprintstart
+            # also weit genug hinter dem Historienbeginn, war sie damals nicht im Sprint (spaeter eingeplant =
+            # nachgeschoben). Nahe am Historienbeginn laesst sich das nicht sagen: dann auslassen.
+            if (-not $beiStart -and $revs[0].Rev -gt 1 -and ($e.Commit - $HistoryFrom).TotalDays -lt 28) { continue }
+            $zugesagt = $beiStart -and $beiStart.Iteration.ToLower() -eq $p -and $script:RemovedStates -notcontains $beiStart.State
+            if ($zugesagt) {
+                $e.Zugesagt++
+                if ($script:DoneStates -contains $beiEnde.State) { $e.Erledigt++ }
+            }
+            if ($beiEnde.Iteration.ToLower() -eq $p) {
+                $e.AmEnde++
+                if (-not $zugesagt) { $e.Nachgeschoben++ }
+            }
+        }
+    }
+    return ConvertTo-SprintSummary -Sprints @($jePfad.Values)
+}
+
+function Get-SprintForeignHours {
+    <#
+      Wie viel der in den Sprints eines Teams gebuchten Zeit von Personen ausserhalb der gezaehlten
+      Kapazitaet stammt: Product Owner, Consultants, Kolleginnen und Kollegen anderer Teams. Diese Arbeit
+      geht nicht in die Teamwerte ein - die Zeile zeigt, wie viel das ist. Grundlage ist der letzte Stand
+      jeder Aufgabe, die im Zeitraum erledigt wurde und im Sprintbaum des Teams liegt.
+    #>
+    param([hashtable]$Revisions, [hashtable]$Index, [string]$SprintPath, [string[]]$TeamAccounts, [datetime]$From)
+    $praefix = ($SprintPath.TrimEnd('\') + '\').ToLower()
+    $team = @{}
+    foreach ($a in @($TeamAccounts)) { if ($a) { $team[$a.ToLower()] = $true } }
+    $ids = @{}
+    foreach ($p in $Index.Keys) {
+        if (($p + '\').StartsWith($praefix, [System.StringComparison]::Ordinal)) { foreach ($id in $Index[$p]) { $ids[$id] = $true } }
+    }
+    $gesamt = 0.0; $fremd = 0.0
+    foreach ($id in $ids.Keys) {
+        $revs = $Revisions[$id]
+        $letzte = $revs[$revs.Count - 1]
+        if (-not (($letzte.Iteration.ToLower() + '\').StartsWith($praefix, [System.StringComparison]::Ordinal))) { continue }
+        if ($script:DoneStates -notcontains $letzte.State -or $letzte.Completed -le 0) { continue }
+        # Abschluss = erste Revision der letzten Folge erledigter Staende
+        $k = $revs.Count - 1
+        while ($k -gt 0 -and $script:DoneStates -contains $revs[$k - 1].State) { $k-- }
+        # Alles Geladene erledigt, Historie beginnt aber nicht bei 1: vor dem Stichtag geschlossen.
+        if ($k -eq 0 -and $revs[0].Rev -gt 1) { continue }
+        if ($revs[$k].Changed -lt $From) { continue }
+        $gesamt += $letzte.Completed
+        if (-not $team.ContainsKey($letzte.Account)) { $fremd += $letzte.Completed }
+    }
+    return [pscustomobject]@{ TreeHours = $gesamt; ForeignHours = $fremd; ForeignPct = (Get-Pct $fremd $gesamt) }
+}
+
+function Get-SprintShare {
+    <#
+      Wo die gebuchten Stunden eines Teams liegen: in den eigenen Sprints, in denen eines anderen Teams im
+      Vergleich oder ausserhalb (Kundenprojekte, Iterationen ohne Team). Prueft die Zuordnung ueber die
+      Personen: Liegt fast alles im eigenen Sprintbaum, stimmt sie.
+    #>
+    param($Items, [string]$OwnPath, [string[]]$OtherPaths)
+    $ord = [System.StringComparison]::Ordinal
+    $eigen = ($OwnPath.TrimEnd('\') + '\').ToLower()
+    $andere = @($OtherPaths | Where-Object { $_ } | ForEach-Object { ($_.TrimEnd('\') + '\').ToLower() } | Where-Object { $_ -ne $eigen })
+    $own = 0.0; $other = 0.0; $outside = 0.0
+    foreach ($it in @($Items)) {
+        $std = [double]$it.Completed
+        if ($std -le 0) { continue }
+        $pfad = ([string]$it.Iteration + '\').ToLower()
+        if ($pfad.StartsWith($eigen, $ord)) { $own += $std }
+        elseif (@($andere | Where-Object { $pfad.StartsWith($_, $ord) }).Count -gt 0) { $other += $std }
+        else { $outside += $std }
+    }
+    $summe = $own + $other + $outside
+    return [pscustomobject]@{
+        Own = $own; Other = $other; Outside = $outside; Total = $summe
+        OwnPct = (Get-Pct $own $summe); OtherPct = (Get-Pct $other $summe); OutsidePct = (Get-Pct $outside $summe)
+    }
+}
+
+# ---------------------------------------------------------------------------
 # Daten laden: TFVC-Changesets
 # ---------------------------------------------------------------------------
 
@@ -480,16 +858,22 @@ function Get-ChangesetData {
 function New-DemoWorkItems {
     # IdOffset: mehrere Demo-Personen in einem Team brauchen disjunkte IDs, sonst haelt
     # die Duplikatpruefung beim Zusammenfuehren ihre Vorgaenge fuer dieselben.
-    param([int]$Months, [int]$Seed = 20260614, [int]$IdOffset = 0)
+    # SprintPath: Sprintbaum des Demo-Teams - neun von zehn Aufgaben liegen darin, der Rest in Kundenprojekten.
+    param([int]$Months, [int]$Seed = 20260614, [int]$IdOffset = 0, [string]$SprintPath)
     $rnd = [System.Random]::new($Seed)
     # Typnamen wie in der echten Collection, damit der Demo-Modus denselben Typfilter durchlaeuft.
     $typeWeights = @('Aufgabe','Aufgabe','Aufgabe','Aufgabe','Fehler','User Story','User Story')
+    # Aktivitaeten ungefaehr so verteilt wie in einer echten Collection, mit einem Rest ohne Angabe.
+    $aktivitaeten = @('Entwicklung','Entwicklung','Entwicklung','Entwicklung','Entwicklung','Entwicklung','Test','Anforderungen','Bereitstellung','')
+    $kunden = @('Mustermann GmbH','Beispiel AG','Demo Kunde KG')
     $items = @()
     $id = 41200 + $IdOffset
     for ($m = $Months - 1; $m -ge 0; $m--) {
         $count = $rnd.Next(2, 7)
         for ($k = 0; $k -lt $count; $k++) {
             $created = (Get-Date).AddMonths(-$m).AddDays($rnd.Next(0, 25)).AddHours(-$rnd.Next(0, 200))
+            # Im laufenden Monat laege das Datum sonst teils in der Zukunft
+            if ($created -gt (Get-Date)) { $created = (Get-Date).AddDays(-$rnd.Next(1, 20)) }
             $type = $typeWeights[$rnd.Next(0, $typeWeights.Count)]
             $orig = [math]::Round(($rnd.Next(2, 40) + $rnd.NextDouble()), 1)
             # tatsaechlich: meist nah dran, manchmal drueber/drunter
@@ -497,8 +881,17 @@ function New-DemoWorkItems {
             $comp = [math]::Round($orig * $factor, 1)
             $cycle = $rnd.Next(1, 25)
             $closed = $created.AddDays($cycle).AddHours($rnd.Next(0, 8))
-            $isOpen = ($m -eq 0 -and $rnd.NextDouble() -lt 0.4)
+            if ($closed -gt (Get-Date)) { $closed = (Get-Date).AddHours(-$rnd.Next(1, 48)) }
+            # Offen: im laufenden Monat haeufig, aelter selten - die liegen gebliebenen Aufgaben
+            $isOpen = ($m -eq 0 -and $rnd.NextDouble() -lt 0.4) -or ($m -ge 3 -and $rnd.NextDouble() -lt 0.04)
             $due = $created.AddDays($rnd.Next(5, 20))
+            # Wie im Echtbetrieb: manche Aufgaben ohne Buchung, ohne Schaetzung oder ohne Aktivitaet
+            $aktivitaet = $aktivitaeten[$rnd.Next(0, $aktivitaeten.Count)]
+            $ohneBuchung = $rnd.NextDouble() -lt 0.12
+            $ohneSchaetzung = $rnd.NextDouble() -lt 0.08
+            $iteration = if (-not $SprintPath) { "Sprint $($rnd.Next(40,60))" }
+                         elseif ($rnd.NextDouble() -lt 0.9) { "$SprintPath\Sprint $($rnd.Next(40,60))" }
+                         else { $kunden[$rnd.Next(0, $kunden.Count)] }
             $id++
             $items += [pscustomobject]@{
                 Id        = $id
@@ -506,20 +899,48 @@ function New-DemoWorkItems {
                 Type      = $type
                 State     = if ($isOpen) { 'Active' } else { @('Closed','Done','Resolved')[$rnd.Next(0,3)] }
                 Created   = $created
-                Changed   = if ($isOpen) { Get-Date } else { $closed }
+                Changed   = if ($isOpen -and $m -eq 0) { Get-Date } elseif ($isOpen) { $created.AddDays($cycle) } else { $closed }
                 Closed    = if ($isOpen) { $null } else { $closed }
                 Due       = $due
-                Original  = $orig
-                Completed = if ($isOpen) { [math]::Round($comp * 0.5, 1) } else { $comp }
+                Original  = if ($ohneSchaetzung) { 0 } else { $orig }
+                Completed = if ($isOpen) { [math]::Round($comp * 0.5, 1) } elseif ($ohneBuchung) { 0 } else { $comp }
                 Remaining = if ($isOpen) { [math]::Round($orig * 0.5, 1) } else { 0 }
                 Priority  = $rnd.Next(1, 5)
+                Activity  = $aktivitaet
                 Project   = @('eEvolution 6','eEvolution Mobile','Mustermann GmbH','Beispiel AG','Demo Kunde KG')[$rnd.Next(0,5)]
-                Iteration = "Sprint $($rnd.Next(40,60))"
+                Iteration = $iteration
                 Area      = 'eEvolution\' + @('Kern','Module','Schnittstellen')[$rnd.Next(0,3)]
             }
         }
     }
     return $items
+}
+
+function New-DemoReopened {
+    <#  Zufaellig ausgewaehlte Demo-Aufgaben gelten als wiedereroeffnet - so zeigt der Demo-Lauf die Zeile.  #>
+    param($Items, [int]$Seed, [double]$Rate = 0.06)
+    $rnd = [System.Random]::new($Seed)
+    $set = @{}
+    foreach ($it in @($Items)) { if ($it -and $rnd.NextDouble() -lt $Rate) { $set[[int]$it.Id] = $true } }
+    return $set
+}
+
+function New-DemoSprintStats {
+    <#  Sprintergebnisse zum Ansehen des Layouts: Zweiwochensprints ueber den Zeitraum.  #>
+    param([int]$Months, [int]$Seed)
+    $rnd = [System.Random]::new($Seed)
+    $ende = (Get-Date).Date
+    $s = $ende.AddMonths(-$Months)
+    $liste = @(); $n = 0
+    while ($s.AddDays(14) -le $ende) {
+        $n++
+        $zu = $rnd.Next(12, 40)
+        $er = [int][math]::Round($zu * (0.62 + $rnd.NextDouble() * 0.36))
+        $na = $rnd.Next(1, 12)
+        $liste += [pscustomobject]@{ Name = "Sprint $n"; Finish = $s.AddDays(13); Zugesagt = $zu; Erledigt = $er; Nachgeschoben = $na; AmEnde = $zu + $na - $rnd.Next(0, 4) }
+        $s = $s.AddDays(14)
+    }
+    return ConvertTo-SprintSummary -Sprints $liste
 }
 
 function New-DemoChangesets {
@@ -671,21 +1092,27 @@ function New-BarChart {
 # (sechs Teams mal zwoelf Monate waeren 72 Balken). Ohne Flaechenfuellung, weil sich
 # ueberlappende Flaechen gegenseitig verdecken.
 function New-MultiLineChart {
-    param([string[]]$Labels, [hashtable[]]$Series, [string]$Unit = '')
+    # Werte duerfen $null sein (nicht erhoben, etwa ein Quartal ohne geschaetzte Aufgabe): Dort setzt
+    # die Linie aus, statt auf null zu fallen. RefLine zeichnet eine gestrichelte Bezugslinie (100 %).
+    param([string[]]$Labels, [hashtable[]]$Series, [string]$Unit = '', [int]$Width = 860, [int]$Height = 300,
+          [double]$RefLine = -1)
     if (-not $Labels -or $Labels.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
     $reihen = @($Series | Where-Object { $_ })
     if ($reihen.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
-    $w = 860; $h = 300; $padL = 48; $padR = 16; $padT = 14; $padB = 46
+    $w = $Width; $h = $Height; $padL = 48; $padR = 16; $padT = 14; $padB = 46
     $plotW = $w - $padL - $padR; $plotH = $h - $padT - $padB
-    $alle = @($reihen | ForEach-Object { $_.Values })
-    $max = Get-NiceMax (($alle | Measure-Object -Maximum).Maximum)
-    # Nachkommastelle, sobald der Gitterabstand keine ganze Zahl ist (Hoechstwert 10 -> Linien bei
-    # 2,5 und 7,5; Hoechstwert 50 -> 12,5 und 37,5). Sonst stuende "3" an der Linie fuer 2,5.
+    $alle = @($reihen | ForEach-Object { $_.Values } | Where-Object { $null -ne $_ })
+    if ($alle.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
+    $max = Get-NiceMax ([math]::Max([double](($alle | Measure-Object -Maximum).Maximum), $RefLine))
+    # So viele Nachkommastellen, wie der Gitterabstand braucht (Hoechstwert 10 -> 2,5 und 7,5;
+    # Hoechstwert 5 -> 1,25 und 3,75). Sonst stuende "1,3" an der Linie fuer 1,25.
     $gitter = $max / 4
-    $achsStellen = if ([math]::Abs($gitter - [math]::Round($gitter)) -gt 1e-9) { 1 } else { 0 }
+    $achsStellen = 0
+    while ($achsStellen -lt 2 -and [math]::Abs($gitter * [math]::Pow(10, $achsStellen) - [math]::Round($gitter * [math]::Pow(10, $achsStellen))) -gt 1e-9) { $achsStellen++ }
     $n = $Labels.Count
-    $step = if ($n -gt 1) { $plotW / ($n - 1) } else { 0 }
-    $xVon = { param($i) if ($n -gt 1) { $padL + $i * $step } else { $padL + $plotW / 2 } }
+    # Punkte mittig in gleich breiten Feldern: Die aeusseren Beschriftungen ragen so nicht ueber den Rand.
+    $step = $plotW / $n
+    $xVon = { param($i) $padL + ($i + 0.5) * $step }
     $sb = [System.Text.StringBuilder]::new()
     [void]$sb.Append("<svg viewBox='0 0 $w $h' class='chart' preserveAspectRatio='xMidYMid meet'>")
     for ($g = 0; $g -le 4; $g++) {
@@ -697,16 +1124,31 @@ function New-MultiLineChart {
     for ($i = 0; $i -lt $n; $i++) {
         [void]$sb.Append("<text x='$((& $xVon $i).ToString('0.#',$inv))' y='$($h-28)' class='axlbl' text-anchor='middle'>$($Labels[$i])</text>")
     }
+    if ($RefLine -ge 0 -and $max -gt 0) {
+        $yRef = ($padT + $plotH - $plotH * $RefLine / $max).ToString('0.#', $inv)
+        [void]$sb.Append("<line x1='$padL' y1='$yRef' x2='$($padL+$plotW)' y2='$yRef' stroke='#64748b' stroke-width='1.2' stroke-dasharray='5 4'/>")
+    }
     for ($j = 0; $j -lt $reihen.Count; $j++) {
         $r = $reihen[$j]
         $col = if ($r.Color) { $r.Color } else { Get-DevColor $j }
-        $pts = @(for ($i = 0; $i -lt $n; $i++) {
+        # Punkte je Wert, $null fuer fehlende; die Linie besteht aus den zusammenhaengenden Stuecken.
+        $pts = New-Object object[] $n
+        for ($i = 0; $i -lt $n; $i++) {
+            if ($null -eq $r.Values[$i]) { continue }
             $v = [double]($r.Values[$i])
             $y = $padT + $plotH - $(if ($max -gt 0) { $plotH * $v / $max } else { 0 })
-            "$((& $xVon $i).ToString('0.#',$inv)),$($y.ToString('0.#',$inv))"
-        })
-        [void]$sb.Append("<polyline points='$($pts -join ' ')' fill='none' stroke='$col' stroke-width='2.5' stroke-linejoin='round' stroke-linecap='round'/>")
+            $pts[$i] = "$((& $xVon $i).ToString('0.#',$inv)),$($y.ToString('0.#',$inv))"
+        }
+        $stueck = New-Object System.Collections.Generic.List[string]
+        for ($i = 0; $i -le $n; $i++) {
+            if ($i -lt $n -and $pts[$i]) { $stueck.Add($pts[$i]); continue }
+            if ($stueck.Count -gt 1) {
+                [void]$sb.Append("<polyline points='$($stueck -join ' ')' fill='none' stroke='$col' stroke-width='2.5' stroke-linejoin='round' stroke-linecap='round'/>")
+            }
+            $stueck.Clear()
+        }
         for ($i = 0; $i -lt $n; $i++) {
+            if (-not $pts[$i]) { continue }
             $c = $pts[$i].Split(',')
             [void]$sb.Append("<circle cx='$($c[0])' cy='$($c[1])' r='3.2' fill='$col'><title>$($Labels[$i]) $($r.Name): $(fmt ([double]$r.Values[$i]) 1) $Unit</title></circle>")
         }
@@ -717,6 +1159,48 @@ function New-MultiLineChart {
         $k++
         "<span><i style='background:$c;width:18px;height:3px;border-radius:2px'></i>$($_.Name)</span>"
     }) -join '') + '</div>'
+    return $sb.ToString() + $legend
+}
+
+# Gestapelte 100-%-Balken, ein Balken je Zeile (Team), ein Segment je Kategorie. Zeigt Anteile; rechts
+# steht die Summe, damit die Groessenordnung sichtbar bleibt. Segments: @{ Name; Color; Dark } (Dark =
+# helle Schrift auf dem Segment); Values: je Zeile ein Array mit einem Wert je Segment.
+function New-StackedBarChart {
+    param([string[]]$Rows, [hashtable[]]$Segments, [object[]]$Values, [string]$Unit = 'h')
+    if (-not $Rows -or $Rows.Count -eq 0 -or -not $Segments) { return '<p class="empty">Keine Daten.</p>' }
+    $labelW = 190; $barW = 570; $sumW = 100; $rowH = 38; $barH = 26; $padT = 6
+    $w = $labelW + $barW + $sumW; $h = $padT * 2 + $Rows.Count * $rowH
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.Append("<svg viewBox='0 0 $w $h' class='chart' preserveAspectRatio='xMidYMid meet'>")
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $y = $padT + $i * $rowH + ($rowH - $barH) / 2
+        $yText = ($y + $barH / 2 + 4).ToString('0.#', $inv)
+        $vals = @($Values[$i])
+        $summe = [double](($vals | Measure-Object -Sum).Sum)
+        [void]$sb.Append("<text x='$($labelW - 10)' y='$yText' text-anchor='end' style='font-size:13px;font-weight:600;fill:var(--ink)'>$($Rows[$i])</text>")
+        if ($summe -le 0) {
+            [void]$sb.Append("<text x='$labelW' y='$yText' class='axlbl'>keine gebuchten Stunden</text>")
+            continue
+        }
+        $x = [double]$labelW
+        for ($j = 0; $j -lt $Segments.Count; $j++) {
+            $v = [double]$vals[$j]
+            if ($v -le 0) { continue }
+            $sw = $barW * $v / $summe
+            $pct = 100 * $v / $summe
+            $seg = $Segments[$j]
+            [void]$sb.Append("<rect x='$($x.ToString('0.##',$inv))' y='$($y.ToString('0.#',$inv))' width='$($sw.ToString('0.##',$inv))' height='$barH' fill='$($seg.Color)'><title>$($Rows[$i]) &middot; $($seg.Name): $(fmt $v 0) $Unit ($(fmt $pct 0) %)</title></rect>")
+            # Beschriftung nur, wo sie ins Segment passt; der Rest steht im Tooltip
+            if ($sw -ge 36) {
+                $tc = if ($seg.Dark) { '#ffffff' } else { '#0f172a' }
+                [void]$sb.Append("<text x='$(($x + $sw / 2).ToString('0.#',$inv))' y='$yText' text-anchor='middle' style='font-size:11.5px;font-weight:600;fill:$tc'>$(fmt $pct 0) %</text>")
+            }
+            $x += $sw
+        }
+        [void]$sb.Append("<text x='$($labelW + $barW + 10)' y='$yText' class='axlbl' style='font-size:12px'>$(fmt $summe 0) $Unit</text>")
+    }
+    [void]$sb.Append('</svg>')
+    $legend = '<div class="legend">' + (($Segments | ForEach-Object { "<span><i style='background:$($_.Color)'></i>$($_.Name)</span>" }) -join '') + '</div>'
     return $sb.ToString() + $legend
 }
 
@@ -808,7 +1292,7 @@ section.card .desc{color:var(--muted);font-size:13px;margin:0 0 16px}
 .donut{width:200px;height:200px}
 .donut-num{font-size:34px;font-weight:700;fill:var(--ink)}
 .donut-sub{font-size:12px;fill:var(--muted)}
-.legend{display:flex;gap:18px;justify-content:center;margin-top:10px;font-size:13px;color:var(--muted)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;justify-content:center;margin-top:10px;font-size:13px;color:var(--muted)}
 .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:middle}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th{text-align:left;color:var(--muted);font-weight:600;border-bottom:2px solid var(--line);padding:8px 10px}
@@ -819,8 +1303,16 @@ td.over{color:var(--red);font-weight:600} td.under{color:var(--green);font-weigh
 table.cmp{font-size:14px} table.cmp td,table.cmp th{padding:10px 12px}
 table.cmp td:first-child{font-weight:600}
 td.win{background:#dcfce7;color:#166534;font-weight:700}
+td.warn{background:#fef3c7;color:#92400e;font-weight:700}
+td.na{color:var(--muted)}
+table.cmp td.ind{padding-left:30px;font-weight:500;color:#334155}
+table.cmp tr.grp td{background:#f1f5f9;color:#334155;font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;padding:7px 12px}
 .sub{font-size:11px;color:var(--muted);font-weight:400;margin-top:2px}
 td.win .sub{color:#3f8f5b}
+td.warn .sub{color:#a16207}
+.chart-h{font-size:14px;margin:8px 0 2px}
+.lesehilfe{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:5px 32px;margin-top:16px;font-size:12.5px;color:var(--muted);line-height:1.45}
+.lesehilfe b{color:var(--ink)}
 .empty{color:var(--muted);text-align:center;padding:18px}
 .scroll{max-height:520px;overflow:auto;border:1px solid var(--line);border-radius:10px}
 /* Vergleichstabelle: nur seitlich scrollen, wenn viele Spalten nicht passen - nie in der Hoehe abschneiden. */
@@ -842,17 +1334,27 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:24px}
 }
 
 function Get-DevMetrics {
-    param($Name, $WorkItems, $Changesets, $MonthList, $DoneStates)
-    $wi = @($WorkItems)
+    <#
+      Kennzahlen einer Person oder eines gepoolten Teams.
+      PeriodFrom: erledigt zaehlt nur, was ab hier abgeschlossen wurde.
+      Reopened:   Hashtable Id -> $true aus der Revisionshistorie; ohne sie bleibt die Kennzahl leer.
+    #>
+    param($Name, $WorkItems, $Changesets, $MonthList, $DoneStates,
+          [datetime]$PeriodFrom = [datetime]::MinValue, [hashtable]$Reopened)
+    $wi = @($WorkItems | Where-Object { $_ })
     foreach ($it in $wi) {
         $eff = if ($it.Closed) { $it.Closed } else { $it.Changed }
         $it | Add-Member -NotePropertyName DoneDate -NotePropertyValue $eff -Force
     }
+    $csListe = @($Changesets | Where-Object { $_ })
     # Nur die gebuchte Ebene fuer alle Aufwandskennzahlen; $wi bleibt vollstaendig, weil die
     # fachliche Breite (ProjectCount) ueber alle Vorgangsarten zaehlen muss - dort entsteht
     # keine Doppelzaehlung, und eine User Story im Projekt X belegt die Einarbeitung genauso.
     $wiB  = Select-BookedItems -Items $wi
-    $done = @($wiB | Where-Object { $DoneStates -contains $_.State })
+    # Erledigt heisst: im Zeitraum abgeschlossen. Die Abfrage laeuft ueber das Aenderungsdatum - eine
+    # vor Jahren geschlossene Aufgabe, die jemand nachtraeglich verschoben hat, zaehlte sonst mit.
+    $erledigtAlle = @($wiB | Where-Object { $DoneStates -contains $_.State })
+    $done = @($erledigtAlle | Where-Object { $_.DoneDate -and $_.DoneDate -ge $PeriodFrom })
     $open = @($wiB | Where-Object { $DoneStates -notcontains $_.State -and $script:RemovedStates -notcontains $_.State })
     # Schaetzgenauigkeit nur ueber ABGESCHLOSSENE Aufgaben mit Plan UND Ist. Eine offene Aufgabe hat
     # ihre Stunden noch nicht voll gebucht, eine ungebuchte gar keine - beide druecken Ist/Plan nach
@@ -882,33 +1384,73 @@ function Get-DevMetrics {
     $ttPct = if (($onTime + $late) -gt 0) { 100 * $onTime / ($onTime + $late) } else { 0 }
     $projCount = @($wi | Where-Object { $_.Project } | Select-Object -ExpandProperty Project -Unique).Count
 
-    $pbm = @(); $abm = @(); $cbm = @(); $csbm = @()
-    foreach ($mk in $MonthList.Key) {
-        $miDone = $done   | Where-Object { $_.DoneDate -and $_.DoneDate.ToString('yyyy-MM') -eq $mk }
-        $miEst  = $miDone | Where-Object { $_.Original -gt 0 -and $_.Completed -gt 0 }
-        $pbm  += [double](($miEst | Measure-Object Original -Sum).Sum)
-        $abm  += [double](($miEst | Measure-Object Completed -Sum).Sum)
-        $cbm  += [double](@($miDone).Count)
-        $csbm += [double](@($Changesets | Where-Object { $_.Date.ToString('yyyy-MM') -eq $mk }).Count)
+    # Wofuer die Zeit verwendet wurde: gebuchte Stunden und Planvolumen je Aktivitaetsgruppe
+    $aktStunden = [ordered]@{}; $aktPlan = [ordered]@{}
+    foreach ($g in Get-ActivityGroupNames) { $aktStunden[$g] = 0.0; $aktPlan[$g] = 0.0 }
+    foreach ($it in $done) {
+        $g = Get-ActivityGroup $it.Activity
+        $aktStunden[$g] += [double]$it.Completed
+        if ($it.Original -gt 0) { $aktPlan[$g] += [double]$it.Original }
     }
-    $csTotal = @($Changesets).Count
-    $filesTotal = [double](($Changesets | Where-Object { $_.Files } | Measure-Object Files -Sum).Sum)
-    $withFiles = @($Changesets | Where-Object { $_.Files }).Count
+
+    # Datenpflege: Wie viele erledigte Aufgaben tragen Buchung, Schaetzung und Aktivitaet?
+    $mitBuchung    = @($done | Where-Object { $_.Completed -gt 0 }).Count
+    $mitSchaetzung = @($done | Where-Object { $_.Original -gt 0 }).Count
+    $mitAktivitaet = @($done | Where-Object { -not [string]::IsNullOrWhiteSpace($_.Activity) }).Count
+    $gebucht       = [double](($done | Measure-Object Completed -Sum).Sum)
+
+    # Alter der offenen Aufgaben seit ihrer Anlage
+    $jetzt = Get-Date
+    $alter = @($open | Where-Object { $_.Created } | ForEach-Object { [math]::Max(0, ($jetzt - $_.Created).TotalDays) })
+    $altOffen = @($alter | Where-Object { $_ -gt $script:OpenAgeDays }).Count
+
+    # Wiedereroeffnet - nur mit Revisionshistorie bekannt, sonst $null (Tabelle zeigt dann nichts)
+    $wiederOffen = if ($null -ne $Reopened) { @($done | Where-Object { $Reopened.ContainsKey([int]$_.Id) }).Count } else { $null }
+
+    # Monatsreihen in einem Durchlauf statt je Monat ueber alle Vorgaenge
+    $n = @($MonthList).Count
+    $pos = @{}; $k = 0
+    foreach ($mk in @($MonthList.Key)) { $pos[$mk] = $k; $k++ }
+    $pbm  = New-Object double[] $n; $abm = New-Object double[] $n; $cbm = New-Object double[] $n
+    $csbm = New-Object double[] $n; $dpbm = New-Object double[] $n; $bbm = New-Object double[] $n
+    foreach ($it in $done) {
+        $mk = $it.DoneDate.ToString('yyyy-MM')
+        if (-not $pos.ContainsKey($mk)) { continue }
+        $i = $pos[$mk]
+        $cbm[$i] += 1
+        $bbm[$i] += [double]$it.Completed
+        if ($it.Original -gt 0) {
+            $dpbm[$i] += [double]$it.Original
+            if ($it.Completed -gt 0) { $pbm[$i] += [double]$it.Original; $abm[$i] += [double]$it.Completed }
+        }
+    }
+    foreach ($c in $csListe) {
+        $mk = $c.Date.ToString('yyyy-MM')
+        if ($pos.ContainsKey($mk)) { $csbm[$pos[$mk]] += 1 }
+    }
+    $csTotal = $csListe.Count
+    $filesTotal = [double](($csListe | Where-Object { $_.Files } | Measure-Object Files -Sum).Sum)
+    $withFiles = @($csListe | Where-Object { $_.Files }).Count
     $avgFiles = if ($withFiles -gt 0) { $filesTotal / $withFiles } else { 0 }
     $activeMonths = @($csbm | Where-Object { $_ -gt 0 }).Count
     $csPerMonth = if ($activeMonths -gt 0) { $csTotal / $activeMonths } else { 0 }
 
     return [pscustomobject]@{
-        Name = $Name; WorkItems = $wi; BookedItems = $wiB; Changesets = @($Changesets)
-        DoneCount = $done.Count; OpenCount = $open.Count
+        Name = $Name; WorkItems = $wi; BookedItems = $wiB; DoneItems = $done; Changesets = $csListe
+        DoneCount = $done.Count; OpenCount = $open.Count; DoneBeforePeriod = $erledigtAlle.Count - $done.Count
         TotalCount = $wi.Count; BookedCount = $wiB.Count
         Planned = $planned; Actual = $actual; Accuracy = $acc; BudgetPct = $budgetPct; EstCount = $est.Count
-        DonePlanned = $donePlanned
+        DonePlanned = $donePlanned; BookedHours = $gebucht
+        ActivityHours = $aktStunden; ActivityPlanned = $aktPlan
+        DoneWithBooking = $mitBuchung; DoneWithEstimate = $mitSchaetzung; DoneWithActivity = $mitAktivitaet
+        OpenAgeMedian = (Get-MedianValue $alter); OpenWithAge = $alter.Count; OpenOld = $altOffen
+        ReopenedCount = $wiederOffen
         Solo = $solo
         OnTime = $onTime; Late = $late; TermintreuePct = $ttPct
         ProjectCount = $projCount
         CsTotal = $csTotal; FilesTotal = $filesTotal; AvgFiles = $avgFiles; CsPerMonth = $csPerMonth
         PlannedByMonth = $pbm; ActualByMonth = $abm; CountByMonth = $cbm; CsByMonth = $csbm
+        DonePlannedByMonth = $dpbm; BookedByMonth = $bbm
         Deviations = $dev
     }
 }
@@ -947,7 +1489,8 @@ function New-TeamMetrics {
 
       MemberData: je Mitglied @{ Name; Hours; Account; WorkItems; Changesets }
     #>
-    param([string]$Name, $MemberData, $MonthList, $DoneStates, [double]$FteHours = 40, [switch]$WithMemberMetrics)
+    param([string]$Name, $MemberData, $MonthList, $DoneStates, [double]$FteHours = 40, [switch]$WithMemberMetrics,
+          [datetime]$PeriodFrom = [datetime]::MinValue, [hashtable]$Reopened)
     $wi = New-Object System.Collections.Generic.List[object]
     $cs = New-Object System.Collections.Generic.List[object]
     $seenWi = @{}; $seenCs = @{}
@@ -955,14 +1498,14 @@ function New-TeamMetrics {
         foreach ($x in @($md.WorkItems))  { if ($x -and -not $seenWi.ContainsKey([int]$x.Id)) { $seenWi[[int]$x.Id] = $true; $wi.Add($x) } }
         foreach ($c in @($md.Changesets)) { if ($c -and -not $seenCs.ContainsKey([int]$c.Id)) { $seenCs[[int]$c.Id] = $true; $cs.Add($c) } }
     }
-    $m = Get-DevMetrics -Name $Name -WorkItems $wi.ToArray() -Changesets $cs.ToArray() -MonthList $MonthList -DoneStates $DoneStates
+    $m = Get-DevMetrics -Name $Name -WorkItems $wi.ToArray() -Changesets $cs.ToArray() -MonthList $MonthList -DoneStates $DoneStates -PeriodFrom $PeriodFrom -Reopened $Reopened
     $hours = [double]((@($MemberData) | ForEach-Object { [double]$_.Hours } | Measure-Object -Sum).Sum)
     $count = @($MemberData).Count
     $fte = if ($FteHours -gt 0) { $hours / $FteHours } else { 0 }
     $members = @(foreach ($md in @($MemberData)) {
         $mm = $null
         if ($WithMemberMetrics) {
-            $mm = Get-DevMetrics -Name $md.Name -WorkItems @($md.WorkItems) -Changesets @($md.Changesets) -MonthList $MonthList -DoneStates $DoneStates
+            $mm = Get-DevMetrics -Name $md.Name -WorkItems @($md.WorkItems) -Changesets @($md.Changesets) -MonthList $MonthList -DoneStates $DoneStates -PeriodFrom $PeriodFrom -Reopened $Reopened
         }
         [pscustomobject]@{ Name = $md.Name; Hours = [double]$md.Hours; Role = [string]$md.Role; Metrics = $mm }
     })
@@ -1068,7 +1611,7 @@ function Build-DevDetail {
   <section class="card">
     <h2>Alle Aufgaben im Detail &ndash; $(Esc $m.Name)</h2>
     <p class="desc">$($m.TotalCount) Vorg&#228;nge im Zeitraum &#252;ber alle Vorgangsarten, neueste zuerst.
-    In die Aufwandskennzahlen gehen davon <b>$($m.BookedCount)</b> ein &#8211; $(Esc (Get-TypeScopeNote))</p>
+    In die Aufwandskennzahlen gehen davon <b>$($m.BookedCount)</b> ein &#8211; $(Get-TypeScopeNote)</p>
     <div class="scroll">
       <table>
         <thead><tr><th>ID</th><th>Projekt</th><th>Typ</th><th>Titel</th><th>Status</th><th class="num">Plan (h)</th><th class="num">Ist (h)</th><th>Abgeschlossen</th></tr></thead>
@@ -1106,7 +1649,7 @@ $bloecke
 }
 
 function Build-CompareBody {
-    param($Devs, $MonthList, $FteHours = 40, [string]$AfterTable = '')
+    param($Devs, $MonthList, $FteHours = 40, [string]$AfterTable = '', [double]$WorkDaysPerYear = 223)
     $cmp = @($Devs)
     # Teams erkennt man an MemberCount (siehe New-TeamMetrics); alles andere ist eine Person.
     $teamModus = @($cmp | Where-Object { $null -ne $_.PSObject.Properties['MemberCount'] }).Count -eq $cmp.Count
@@ -1115,21 +1658,85 @@ function Build-CompareBody {
     # Bei einer Person gleicht das Teilzeit aus, bei einem Team die Teamgroesse - ein Team mit
     # fuenf Leuten liefert zwangslaeufig mehr als eines mit zwei.
     $faktor = @($cmp | ForEach-Object { if ($_.Hours -gt 0) { $FteHours / $_.Hours } else { 1 } })
+    # Arbeitszeit im Zeitraum je Spalte, Grundlage der Abdeckung: Wochenstunden auf Arbeitstage verteilt.
+    $monate = @($MonthList).Count
+    foreach ($m in $cmp) { $m | Add-Member Capacity ([double]$m.Hours / 5 * $WorkDaysPerYear * $monate / 12) -Force }
+    $mitSprints = @($cmp | Where-Object { $_.SprintStats -or $_.SprintShare -or $_.SprintForeign }).Count -gt 0
 
-    # sel = wie der Wert aus einem Entwickler-Objekt kommt; norm = auf Vollzeit hochrechnen;
-    # better = welcher Wert gruen markiert wird (high | low | acc | none).
-    $rowsDef = @(
-        @{ label = 'Aufgaben erledigt';      sel = { param($m) $m.DoneCount };      t = 'int'; norm = $true;  better = 'high' },
-        @{ label = 'Geliefertes Planvolumen'; sel = { param($m) $m.DonePlanned };   t = 'h';   norm = $true;  better = 'high' },
-        @{ label = 'Offene Aufgaben';         sel = { param($m) $m.OpenCount };      t = 'int'; norm = $false; better = 'none' },
-        @{ label = 'Geplant';                 sel = { param($m) $m.Planned };        t = 'h';   norm = $false; better = 'none' },
-        @{ label = 'Tats&#228;chlich';        sel = { param($m) $m.Actual };         t = 'h';   norm = $false; better = 'none' },
-        @{ label = 'Sch&#228;tzgenauigkeit';  sel = { param($m) $m.Accuracy };       t = 'pct'; norm = $false; better = 'acc' },
-        @{ label = 'Termintreue';             sel = { param($m) $m.TermintreuePct }; t = 'pct'; norm = $false; better = 'high' },
-        @{ label = 'Projekte/Kunden';         sel = { param($m) $m.ProjectCount };   t = 'int'; norm = $false; better = 'none' },
-        @{ label = 'Changesets';              sel = { param($m) $m.CsTotal };        t = 'int'; norm = $true;  better = 'high' },
-        @{ label = 'Ge&#228;nderte Dateien';  sel = { param($m) $m.FilesTotal };     t = 'int'; norm = $true;  better = 'high'; nurWennErhoben = $true }
-    )
+    # Zeilen der Vergleichstabelle, in Gruppen. Je Zeile:
+    #   sel       = Wert aus einem Entwickler- oder Team-Objekt; $null = nicht erhoben (Zelle zeigt "-")
+    #   norm      = auf eine Vollzeitstelle umrechnen
+    #   better    = welcher Wert gruen markiert wird (high | low | acc | none)
+    #   warnBelow = Schwelle, unter der die Zelle gelb wird: duenne Datengrundlage
+    #   sub       = Zusatzzeile in der Zelle
+    #   nurWennErhoben / nurWennDa = Zeile ausblenden, wenn ueberall 0 bzw. nirgends ein Wert steht
+    $von = { param($teil, $ganz) "$(fmt $teil 0) von $(fmt $ganz 0)" }
+    $zeilen = New-Object System.Collections.Generic.List[object]
+    $zeilen.Add(@{ group = 'Kapazit&#228;t und Abdeckung' })
+    if ($teamModus) {
+        $zeilen.Add(@{ label = 'Personen';                 sel = { param($m) $m.MemberCount }; t = 'int'; better = 'none' })
+        $zeilen.Add(@{ label = 'Vollzeit&#228;quivalente'; sel = { param($m) $m.Fte };         t = 'dec'; better = 'none' })
+    }
+    $zeilen.Add(@{ label = 'Abdeckung der Arbeitszeit'; t = 'pct'; better = 'none'; warnBelow = $script:CoverageWarnPct
+        sel = { param($m) Get-Pct $m.BookedHours $m.Capacity }
+        sub = { param($m) "$(& $von $m.BookedHours $m.Capacity) h" } })
+
+    $zeilen.Add(@{ group = 'Leistung' })
+    $zeilen.Add(@{ label = 'Aufgaben erledigt';       sel = { param($m) $m.DoneCount };   t = 'int'; norm = $true; better = 'high' })
+    $zeilen.Add(@{ label = 'Geliefertes Planvolumen'; sel = { param($m) $m.DonePlanned }; t = 'h';   norm = $true; better = 'high' })
+    # Planvolumen nach Art der Arbeit (Aktivitaet der Aufgabe) - beschreibend, deshalb ohne Gruen
+    foreach ($g in Get-ActivityGroupNames) {
+        $zeilen.Add(@{ label = "davon $g"; indent = $true; grp = $g; t = 'h'; norm = $true; better = 'none'; nurWennErhoben = $true
+            sel = { param($m, $row) if ($m.ActivityPlanned) { $m.ActivityPlanned[$row.grp] } }
+            sub = { param($m, $row, $roh) $p = Get-Pct $roh $m.DonePlanned; if ($null -ne $p) { "absolut $(fmt $roh 0) &middot; $(fmt $p 0) %" } } })
+    }
+    $zeilen.Add(@{ label = 'Changesets';            sel = { param($m) $m.CsTotal };      t = 'int'; norm = $true; better = 'high' })
+    $zeilen.Add(@{ label = 'Ge&#228;nderte Dateien'; sel = { param($m) $m.FilesTotal };  t = 'int'; norm = $true; better = 'high'; nurWennErhoben = $true })
+    $zeilen.Add(@{ label = 'Projekte/Kunden';       sel = { param($m) $m.ProjectCount }; t = 'int'; better = 'none' })
+
+    $zeilen.Add(@{ group = 'Sch&#228;tzung und Termine' })
+    $zeilen.Add(@{ label = 'Geplant';          sel = { param($m) $m.Planned }; t = 'h'; better = 'none' })
+    $zeilen.Add(@{ label = 'Tats&#228;chlich'; sel = { param($m) $m.Actual };  t = 'h'; better = 'none' })
+    $zeilen.Add(@{ label = 'Sch&#228;tzgenauigkeit'; sel = { param($m) $m.Accuracy }; t = 'pct'; better = 'acc'
+        sub = { param($m) "$($m.EstCount) Aufgaben" } })
+    $zeilen.Add(@{ label = 'Termintreue'; sel = { param($m) $m.TermintreuePct }; t = 'pct'; better = 'high' })
+
+    if ($mitSprints) {
+        $zeilen.Add(@{ group = 'Sprints' })
+        $zeilen.Add(@{ label = 'Sprint-Verl&#228;sslichkeit'; t = 'pct'; better = 'high'; nurWennDa = $true
+            sel = { param($m) if ($m.SprintStats) { $m.SprintStats.Reliability } }
+            sub = { param($m) "$(& $von $m.SprintStats.Completed $m.SprintStats.Committed) &middot; $($m.SprintStats.Count) Sprints" } })
+        $zeilen.Add(@{ label = 'Im Sprint nachgeschoben'; t = 'pct'; better = 'none'; nurWennDa = $true
+            sel = { param($m) if ($m.SprintStats) { $m.SprintStats.AddedPct } }
+            sub = { param($m) "$(& $von $m.SprintStats.Added $m.SprintStats.AtEnd) Aufgaben" } })
+        $zeilen.Add(@{ label = 'Arbeit in eigenen Sprints'; t = 'pct'; better = 'none'; nurWennDa = $true
+            sel = { param($m) if ($m.SprintShare) { $m.SprintShare.OwnPct } }
+            sub = { param($m) "andere&nbsp;Teams&nbsp;$(fmt ([double]$m.SprintShare.OtherPct) 0)&nbsp;% &middot; sonst&nbsp;$(fmt ([double]$m.SprintShare.OutsidePct) 0)&nbsp;%" } })
+        $zeilen.Add(@{ label = 'Sprintarbeit Nicht-Gez&#228;hlter'; t = 'pct'; better = 'none'; nurWennDa = $true
+            sel = { param($m) if ($m.SprintForeign) { $m.SprintForeign.ForeignPct } }
+            sub = { param($m) "$(& $von $m.SprintForeign.ForeignHours $m.SprintForeign.TreeHours) h" } })
+    }
+
+    $zeilen.Add(@{ group = 'Qualit&#228;t und Bestand' })
+    $zeilen.Add(@{ label = 'Wiederer&#246;ffnete Aufgaben'; t = 'pct'; better = 'none'; nurWennDa = $true
+        sel = { param($m) if ($null -ne $m.ReopenedCount) { Get-Pct $m.ReopenedCount $m.DoneCount } }
+        sub = { param($m) & $von $m.ReopenedCount $m.DoneCount } })
+    $zeilen.Add(@{ label = 'Offene Aufgaben'; sel = { param($m) $m.OpenCount }; t = 'int'; norm = $true; better = 'none' })
+    $zeilen.Add(@{ label = 'Medianalter'; indent = $true; t = 'd'; better = 'none'; nurWennDa = $true
+        sel = { param($m) if ($m.OpenWithAge -gt 0) { $m.OpenAgeMedian } } })
+    $zeilen.Add(@{ label = "l&#228;nger als $($script:OpenAgeDays) Tage offen"; indent = $true; t = 'pct'; better = 'none'; nurWennDa = $true
+        sel = { param($m) Get-Pct $m.OpenOld $m.OpenWithAge }
+        sub = { param($m) & $von $m.OpenOld $m.OpenWithAge } })
+
+    $zeilen.Add(@{ group = 'Datenpflege der erledigten Aufgaben' })
+    $zeilen.Add(@{ label = 'mit gebuchter Zeit'; t = 'pct'; better = 'none'; warnBelow = $script:DataQualityWarnPct
+        sel = { param($m) Get-Pct $m.DoneWithBooking $m.DoneCount };  sub = { param($m) & $von $m.DoneWithBooking $m.DoneCount } })
+    $zeilen.Add(@{ label = 'mit Sch&#228;tzung'; t = 'pct'; better = 'none'; warnBelow = $script:DataQualityWarnPct
+        sel = { param($m) Get-Pct $m.DoneWithEstimate $m.DoneCount }; sub = { param($m) & $von $m.DoneWithEstimate $m.DoneCount } })
+    $zeilen.Add(@{ label = 'mit Aktivit&#228;t'; t = 'pct'; better = 'none'; warnBelow = $script:DataQualityWarnPct
+        sel = { param($m) Get-Pct $m.DoneWithActivity $m.DoneCount }; sub = { param($m) & $von $m.DoneWithActivity $m.DoneCount } })
+    # ToArray statt @(): @() ueber eine List[object] mit Hashtables wirft in PS 5.1 "Argumenttypen stimmen nicht ueberein".
+    $rowsDef = $zeilen.ToArray()
 
     # Nur mit -WithHandovers vorhanden: dieselbe Kennzahl ohne uebernommene Aufgaben.
     # Eingefuegt direkt hinter der Schaetzgenauigkeit - Position ueber das Label gesucht,
@@ -1138,53 +1745,71 @@ function Build-CompareBody {
     if ($alleSolo) {
         $pos = 0
         for ($i = 0; $i -lt $rowsDef.Count; $i++) { if ($rowsDef[$i].label -eq 'Sch&#228;tzgenauigkeit') { $pos = $i } }
-        $soloLabel   = if ($teamModus) { '&nbsp;&nbsp;davon nur im Team bearbeitet' } else { '&nbsp;&nbsp;davon allein bearbeitet' }
+        $soloLabel   = if ($teamModus) { 'davon nur im Team bearbeitet' } else { 'davon allein bearbeitet' }
         $fremdLabel  = if ($teamModus) { 'Stunden teamfremder Personen' } else { 'Fremde Stunden in den Ist-Werten' }
         # PowerShell-Bereiche zaehlen rueckwaerts, wenn Start > Ende (10..9 = 10, 9) - darum absichern.
         $danach = if ($pos -lt $rowsDef.Count - 1) { @($rowsDef[($pos + 1)..($rowsDef.Count - 1)]) } else { @() }
         $rowsDef = @($rowsDef[0..$pos]) + @(
-            @{ label = $soloLabel;  sel = { param($m) $m.Solo.Accuracy };     t = 'pct'; norm = $false; better = 'acc' },
-            @{ label = $fremdLabel; sel = { param($m) $m.Solo.ForeignHours }; t = 'h';   norm = $false; better = 'none' }
+            @{ label = $soloLabel;  indent = $true; sel = { param($m) $m.Solo.Accuracy }; t = 'pct'; better = 'acc' },
+            @{ label = $fremdLabel; sel = { param($m) $m.Solo.ForeignHours }; t = 'h';   better = 'none' }
         ) + $danach
     }
 
-    # Teamzeilen vorneweg: Groesse und Kapazitaet, ohne die kein Teamwert einzuordnen ist.
-    if ($teamModus) {
-        $rowsDef = @(
-            @{ label = 'Personen';                   sel = { param($m) $m.MemberCount }; t = 'int'; norm = $false; better = 'none' },
-            @{ label = 'Vollzeit&#228;quivalente';   sel = { param($m) $m.Fte };         t = 'dec'; norm = $false; better = 'none' }
-        ) + $rowsDef
+    # Zeilen ausblenden, deren Werte nicht erhoben wurden: ueberall 0 (Dateien ohne -IncludeChangesetFiles,
+    # eine Aktivitaet, die niemand nutzt) oder nirgends ein Wert (Sprints ohne Historie). Eine Zeile voller
+    # Nullen liest sich als "niemand hat etwas getan".
+    $sichtbar = New-Object System.Collections.Generic.List[object]
+    foreach ($row in $rowsDef) {
+        if (-not $row.group) {
+            $werte = @($cmp | ForEach-Object { & $row.sel $_ $row } | Where-Object { $null -ne $_ })
+            if ($row.nurWennDa -and $werte.Count -eq 0) { continue }
+            if ($row.nurWennErhoben -and @($werte | Where-Object { [double]$_ -ne 0 }).Count -eq 0) { continue }
+        }
+        $sichtbar.Add($row)
     }
-
-    # Zeilen, deren Werte nur mit einem eigenen Schalter erhoben werden (Dateien: -IncludeChangesetFiles),
-    # ausblenden, wenn ueberall 0 steht - eine Zeile voller Nullen liest sich als "niemand hat etwas getan".
-    $rowsDef = @($rowsDef | Where-Object {
-        $row = $_
-        if (-not $row.nurWennErhoben) { return $true }
-        @($cmp | Where-Object { [double](& $row.sel $_) -ne 0 }).Count -gt 0
+    # Gruppenkoepfe ohne sichtbare Zeile darunter entfallen
+    $rowsDef = @(for ($i = 0; $i -lt $sichtbar.Count; $i++) {
+        if ($sichtbar[$i].group -and ($i -eq $sichtbar.Count - 1 -or $sichtbar[$i + 1].group)) { continue }
+        $sichtbar[$i]
     })
+
+    $spalten = $cmp.Count
     $tableRows = ($rowsDef | ForEach-Object {
         $row = $_
-        $roh  = @(for ($i = 0; $i -lt $cmp.Count; $i++) { [double](& $row.sel $cmp[$i]) })
-        $wert = @(for ($i = 0; $i -lt $cmp.Count; $i++) { if ($row.norm) { $roh[$i] * $faktor[$i] } else { $roh[$i] } })
-        # Bestwert bestimmen; bei Gleichstand wird keiner hervorgehoben.
-        $best = $null
-        if ($row.better -eq 'high')     { $best = ($wert | Measure-Object -Maximum).Maximum }
-        elseif ($row.better -eq 'low')  { $best = ($wert | Measure-Object -Minimum).Minimum }
-        elseif ($row.better -eq 'acc')  {
-            $abst = @($wert | ForEach-Object { [math]::Abs($_ - 100) })
-            $minAbst = ($abst | Measure-Object -Minimum).Minimum
-            $best = $wert[[array]::IndexOf($abst, $minAbst)]
+        if ($row.group) { return "<tr class='grp'><td colspan='$($spalten + 1)'>$($row.group)</td></tr>" }
+        $roh  = New-Object object[] $spalten
+        $wert = New-Object object[] $spalten
+        for ($i = 0; $i -lt $spalten; $i++) {
+            $v = & $row.sel $cmp[$i] $row
+            if ($null -eq $v) { continue }
+            $roh[$i]  = [double]$v
+            $wert[$i] = if ($row.norm) { [double]$v * $faktor[$i] } else { [double]$v }
         }
-        $eindeutig = $true
-        if ($null -ne $best) { $eindeutig = (@($wert | Where-Object { $_ -eq $best }).Count -eq 1) }
-        $lblExtra = if ($row.norm) { " <span class='sub' style='display:inline'>(je Vollzeit)</span>" } else { '' }
-        $zellen = @(for ($i = 0; $i -lt $cmp.Count; $i++) {
-            $cls = if ($eindeutig -and $null -ne $best -and $wert[$i] -eq $best) { 'win' } else { '' }
-            $sub = if ($row.norm) { "<div class='sub'>absolut $([int]$roh[$i])</div>" } else { '' }
+        # Bestwert unter den vorhandenen Werten; bei Gleichstand wird keiner hervorgehoben.
+        $da = @($wert | Where-Object { $null -ne $_ })
+        $best = $null
+        if ($da.Count -gt 1) {
+            if ($row.better -eq 'high')    { $best = ($da | Measure-Object -Maximum).Maximum }
+            elseif ($row.better -eq 'low') { $best = ($da | Measure-Object -Minimum).Minimum }
+            elseif ($row.better -eq 'acc') {
+                $abst = @($da | ForEach-Object { [math]::Abs($_ - 100) })
+                $best = $da[[array]::IndexOf($abst, ($abst | Measure-Object -Minimum).Minimum)]
+            }
+            if ($null -ne $best -and @($da | Where-Object { $_ -eq $best }).Count -ne 1) { $best = $null }
+        }
+        # Eingerueckte Unterzeilen erben die Einheit ihrer Hauptzeile - "(je Vollzeit)" steht nur dort.
+        $lblExtra = if ($row.norm -and -not $row.indent) { " <span class='sub' style='display:inline'>(je Vollzeit)</span>" } else { '' }
+        $lblKlasse = if ($row.indent) { " class='ind'" } else { '' }
+        $zellen = @(for ($i = 0; $i -lt $spalten; $i++) {
+            if ($null -eq $wert[$i]) { "<td class='num na'>&ndash;</td>"; continue }
+            $cls = if ($null -ne $best -and $wert[$i] -eq $best) { 'win' }
+                   elseif ($row.warnBelow -and $wert[$i] -lt $row.warnBelow) { 'warn' }
+                   else { '' }
+            $subTxt = if ($row.sub) { & $row.sub $cmp[$i] $row $roh[$i] } elseif ($row.norm) { "absolut $(fmt $roh[$i] 0)" } else { '' }
+            $sub = if ($subTxt) { "<div class='sub'>$subTxt</div>" } else { '' }
             "<td class='num $cls'>$(Format-Metric $wert[$i] $row.t)$sub</td>"
         }) -join ''
-        "<tr><td>$($row.label)$lblExtra</td>$zellen</tr>"
+        "<tr><td$lblKlasse>$($row.label)$lblExtra</td>$zellen</tr>"
     }) -join "`n"
 
     # Volumen-Diagramme auf Vollzeit normiert, Stunden-Diagramm absolut (tatsaechlich geleistet)
@@ -1200,7 +1825,49 @@ function Build-CompareBody {
     # den Verlauf, gruppierte Balken wuerden zu einem Zaun aus Dutzenden schmaler Striche.
     $chartTasks = New-MultiLineChart -Labels $MonthList.Label -Series (& $reihe 'CountByMonth'  $true)  -Unit 'Aufgaben'
     $chartCs    = New-MultiLineChart -Labels $MonthList.Label -Series (& $reihe 'CsByMonth'     $true)  -Unit 'Changesets'
-    $chartHours = New-MultiLineChart -Labels $MonthList.Label -Series (& $reihe 'ActualByMonth' $false) -Unit 'h'
+    # Alle gebuchten Stunden erledigter Aufgaben, auch ungeschaetzte - das ist die erfasste Arbeitszeit.
+    $chartHours = New-MultiLineChart -Labels $MonthList.Label -Series (& $reihe 'BookedByMonth' $false) -Unit 'h'
+
+    # Aktivitaetsprofil: Anteil der gebuchten Stunden je Aktivitaet, ein Balken je Spalte. Nur Aktivitaeten,
+    # die irgendwo vorkommen - ein leeres Segment in der Legende verwirrt.
+    $segNamen = @(Get-ActivityGroupNames | Where-Object {
+        $g = $_
+        @($cmp | Where-Object { $_.ActivityHours -and $_.ActivityHours[$g] -gt 0 }).Count -gt 0
+    })
+    $segmente = @($segNamen | ForEach-Object { @{ Name = $_; Color = $script:ActivityColors[$_]; Dark = ($_ -ne $script:ActivityNone) } })
+    $aktWerte = @($cmp | ForEach-Object { $m = $_; ,@($segNamen | ForEach-Object { [double]$m.ActivityHours[$_] }) })
+    $chartAkt = New-StackedBarChart -Rows @($cmp | ForEach-Object { Esc $_.Name }) -Segments $segmente -Values $aktWerte -Unit 'h'
+
+    # Verlauf je Quartal: dieselben Kennzahlen statt als Jahreswert. Werte je Monat, damit angebrochene
+    # Quartale vergleichbar bleiben; ohne Grundlage (kein geschaetzter Abschluss, kein Sprint) $null.
+    $quartale = @(Get-QuarterList -MonthList $MonthList)
+    $qLabels  = @($quartale | ForEach-Object { $_.Label })
+    $qSumme   = { param($arr, $q) $s = 0.0; foreach ($i in $q.Indizes) { $s += [double]$arr[$i] }; $s }
+    $qReihe   = {
+        param([scriptblock]$Wert)
+        @(for ($j = 0; $j -lt $cmp.Count; $j++) {
+            $vals = New-Object object[] $quartale.Count
+            for ($k = 0; $k -lt $quartale.Count; $k++) { $vals[$k] = & $Wert $cmp[$j] $j $quartale[$k] }
+            @{ Name = (Esc $cmp[$j].Name); Color = (Get-DevColor $j); Values = $vals }
+        })
+    }
+    $qB = 520; $qH = 250
+    $chartQPlan = New-MultiLineChart -Labels $qLabels -Unit 'h' -Width $qB -Height $qH -Series (& $qReihe {
+        param($m, $j, $q) if ($q.Monate -gt 0) { (& $qSumme $m.DonePlannedByMonth $q) * $faktor[$j] / $q.Monate } })
+    $chartQAcc = New-MultiLineChart -Labels $qLabels -Unit '%' -Width $qB -Height $qH -RefLine 100 -Series (& $qReihe {
+        param($m, $j, $q) $p = & $qSumme $m.PlannedByMonth $q; if ($p -gt 0) { 100 * (& $qSumme $m.ActualByMonth $q) / $p } })
+    $chartQCov = New-MultiLineChart -Labels $qLabels -Unit '%' -Width $qB -Height $qH -Series (& $qReihe {
+        param($m, $j, $q) $kap = [double]$m.Hours / 5 * $WorkDaysPerYear / 12 * $q.Monate; if ($kap -gt 0) { 100 * (& $qSumme $m.BookedByMonth $q) / $kap } })
+    $sprintQuartal = ''
+    if (@($cmp | Where-Object { $_.SprintStats }).Count -gt 0) {
+        $chartQSprint = New-MultiLineChart -Labels $qLabels -Unit '%' -Width $qB -Height $qH -Series (& $qReihe {
+            param($m, $j, $q)
+            if (-not $m.SprintStats) { return }
+            $imQuartal = @($m.SprintStats.Sprints | Where-Object { (Get-QuarterKey $_.Finish) -eq $q.Key })
+            $zu = [double](($imQuartal | Measure-Object Zugesagt -Sum).Sum)
+            if ($zu -gt 0) { 100 * [double](($imQuartal | Measure-Object Erledigt -Sum).Sum) / $zu } })
+        $sprintQuartal = "<div><h3 class='chart-h'>Sprint-Verl&#228;sslichkeit</h3>$chartQSprint</div>"
+    }
 
     # Untertitel je Spalte: Teams bringen ihn mit (Personen, Stunden, VZAe), Personen nur die Stunden.
     $untertitel = { param($m) if ($m.Subtitle) { $m.Subtitle } else { "$($m.Hours) h/Woche" } }
@@ -1216,22 +1883,43 @@ function Build-CompareBody {
 
     $fteTxt = (fmt $FteHours 0)
     $normTxt = if ($teamModus) {
-        "Output-Kennzahlen (Aufgaben, Planvolumen, Changesets, Dateien) sind <b>je Vollzeitstelle</b> angegeben: Teamsumme geteilt durch die Vollzeit&#228;quivalente des Teams ($fteTxt h = 1 VZ&#196;). Sonst h&#228;tte das gr&#246;&#223;ere Team automatisch die besseren Zahlen. Der tats&#228;chliche Teamwert steht klein als &bdquo;absolut&ldquo; darunter.
+        "Mengen (Aufgaben, Planvolumen, Changesets, Dateien, offene Aufgaben) sind <b>je Vollzeitstelle</b> angegeben: Teamsumme geteilt durch die Vollzeit&#228;quivalente des Teams ($fteTxt h = 1 VZ&#196;). Sonst h&#228;tte das gr&#246;&#223;ere Team automatisch die besseren Zahlen. Der tats&#228;chliche Teamwert steht klein als &bdquo;absolut&ldquo; darunter.
       <br>Alle Teamwerte entstehen aus <b>Teamsummen</b>, nicht aus Mittelwerten der Mitglieder: Die Genauigkeit eines Teams ist Summe-Ist durch Summe-Plan, Projekte z&#228;hlen als Vereinigungsmenge. &Uuml;bergaben innerhalb eines Teams verzerren nichts &ndash; die Stunden geh&#246;ren dem Team so oder so."
     } else {
-        "Output-Kennzahlen (Aufgaben, Planvolumen, Changesets, Dateien) sind auf <b>$fteTxt-Std-Vollzeit hochgerechnet</b>, damit der Vergleich fair ist &ndash; der tats&#228;chliche Wert steht klein als &bdquo;absolut&ldquo; darunter."
+        "Mengen (Aufgaben, Planvolumen, Changesets, Dateien, offene Aufgaben) sind auf <b>$fteTxt-Std-Vollzeit hochgerechnet</b>, damit der Vergleich fair ist &ndash; der tats&#228;chliche Wert steht klein als &bdquo;absolut&ldquo; darunter."
     }
     $titel = if ($teamModus) { 'Teams im Vergleich &ndash; fair nach Kapazit&#228;t' } else { 'Kennzahlen im Vergleich &ndash; fair nach Arbeitszeit' }
     $normHinweis = if ($teamModus) { "je Vollzeitstelle ($fteTxt h)" } else { "auf $fteTxt-h-Vollzeit hochgerechnet" }
+
+    # Lesehilfe unter der Tabelle: wie jede Zeile entsteht. Nur fuer Zeilen, die im Bericht stehen.
+    $sichtbareLabels = @($rowsDef | Where-Object { $_.label } | ForEach-Object { $_.label })
+    $lesehilfe = New-Object System.Collections.Generic.List[string]
+    $lesehilfe.Add("<div><b>Abdeckung der Arbeitszeit</b> &ndash; gebuchte Stunden erledigter Aufgaben geteilt durch die Arbeitszeit im Zeitraum (Wochenstunden, $(fmt $WorkDaysPerYear 0) Arbeitstage im Jahr nach Urlaub und Feiertagen, Krankheit nicht abgezogen). Zeigt, wie viel der Arbeit die &uuml;brigen Kennzahlen &uuml;berhaupt sehen. Gelb unter $($script:CoverageWarnPct) %.</div>")
+    $lesehilfe.Add("<div><b>Geliefertes Planvolumen</b> &ndash; Summe der Sch&auml;tzungen aller im Zeitraum erledigten Aufgaben; gewichtet nach Aufgabengr&ouml;&szlig;e statt nach St&uuml;ckzahl. <b>davon &hellip;</b> teilt es nach der Aktivit&auml;t der Aufgabe auf: Das ordnet die Arbeit ein, nicht die Person.</div>")
+    $lesehilfe.Add("<div><b>Sch&auml;tzgenauigkeit</b> &ndash; Ist durch Plan &uuml;ber die erledigten Aufgaben mit Plan und Ist; 100 % = punktgenau, dar&uuml;ber mehr Aufwand als gesch&auml;tzt. <b>Geplant</b> und <b>Tats&auml;chlich</b> sind die Summen dieser Aufgaben. <b>Termintreue</b> &ndash; Abschluss vor dem F&auml;lligkeitsdatum, ohne Datum innerhalb der Sch&auml;tzung plus 15 %.</div>")
+    if ($sichtbareLabels -contains 'Sprint-Verl&#228;sslichkeit') {
+        $lesehilfe.Add("<div><b>Sprint-Verl&auml;sslichkeit</b> &ndash; Anteil der Aufgaben, die am Ende des ersten Sprinttags im Sprint lagen und am Ende des letzten erledigt waren; alle Aufgaben im Sprint, gleich wer sie bearbeitet. <b>Nachgeschoben</b> &ndash; Anteil der Aufgaben am Sprintende, die erst w&auml;hrend des Sprints dazukamen.</div>")
+    }
+    if ($sichtbareLabels -contains 'Arbeit in eigenen Sprints') {
+        $lesehilfe.Add("<div><b>Arbeit in eigenen Sprints</b> &ndash; Anteil der gebuchten Stunden, die im Sprintbaum des eigenen Teams liegen; pr&uuml;ft die Zuordnung &uuml;ber die Personen. <b>Sprintarbeit Nicht-Gez&auml;hlter</b> &ndash; Anteil der Stunden in den Teamsprints, die Personen au&szlig;erhalb der gez&auml;hlten Kapazit&auml;t gebucht haben (Product Owner, Consultants, andere Teams); sie gehen nicht in die Teamwerte ein.</div>")
+    }
+    if ($sichtbareLabels -contains 'Wiederer&#246;ffnete Aufgaben') {
+        $lesehilfe.Add("<div><b>Wiederer&ouml;ffnete Aufgaben</b> &ndash; erledigte Aufgaben, die im Zeitraum mindestens einmal aus &bdquo;erledigt&ldquo; zur&uuml;ck in Arbeit gingen. Ein Qualit&auml;tssignal mit Vorbehalt: Wer Nacharbeit als neuen Fehler anlegt, statt die Aufgabe wieder zu &ouml;ffnen, taucht hier nicht auf.</div>")
+    }
+    $lesehilfe.Add("<div><b>Offene Aufgaben</b> &ndash; heute offen und im Zeitraum bearbeitet; seit &uuml;ber einem Jahr unber&uuml;hrte Altbest&auml;nde bleiben au&szlig;en vor. <b>Medianalter</b> seit Anlage: Ein hoher Wert hei&szlig;t, dass Aufgaben lange offen mitlaufen &ndash; etwa in Kundenprojekten &ndash;, nicht, dass langsam gearbeitet wird.</div>")
+    $lesehilfe.Add("<div><b>Datenpflege</b> &ndash; Anteil der erledigten Aufgaben mit gebuchter Zeit, mit Sch&auml;tzung und mit Aktivit&auml;t. L&uuml;cken dr&uuml;cken die Leistungswerte, ohne dass weniger gearbeitet wurde. Gelb unter $($script:DataQualityWarnPct) %.</div>")
+
     return @"
   <section class="card">
     <h2>$titel</h2>
     <p class="desc">
       Verglichen werden $($cmp.Count) $($einheit): $werTxt.
       $normTxt
-      Quoten (Genauigkeit, Termintreue) und Stundenwerte sind arbeitszeitunabh&#228;ngig und bleiben unver&#228;ndert.
-      Gr&#252;n = der jeweils g&#252;nstigste Wert; bei Gleichstand wird nichts hervorgehoben.
-      <br>$(Esc (Get-TypeScopeNote))
+      Quoten und Stundenwerte sind arbeitszeitunabh&#228;ngig und bleiben unver&#228;ndert.
+      <b style="color:#166534">Gr&#252;n</b> = der jeweils g&#252;nstigste Wert, bei Gleichstand keiner.
+      <b style="color:#92400e">Gelb</b> = d&#252;nne Datengrundlage: Die &uuml;brigen Werte dieser Spalte beruhen auf einem kleinen Teil der Arbeit.
+      &ndash; = nicht erhoben.
+      <br>$(Get-TypeScopeNote)
     </p>
     <div class="hscroll">
     <table class="cmp">
@@ -1239,8 +1927,34 @@ function Build-CompareBody {
       <tbody>$tableRows</tbody>
     </table>
     </div>
+    <div class="lesehilfe">
+$($lesehilfe -join "`n")
+    </div>
   </section>
 $AfterTable
+
+  <section class="card">
+    <h2>Wof&#252;r die gebuchte Zeit verwendet wurde</h2>
+    <p class="desc">Anteil der gebuchten Stunden erledigter Aufgaben je Aktivit&auml;t (Feld &bdquo;Aktivit&auml;t&ldquo; der Aufgabe).
+      Das beschreibt die Art der Arbeit und wertet nicht: Wer viel Anforderungsarbeit leistet, leistet keine schlechtere Entwicklung, sondern eine andere.
+      Ein gro&szlig;er grauer Anteil hei&szlig;t, dass das Feld kaum gepflegt ist &ndash; dann bleibt offen, woran gearbeitet wurde.
+      Die Aufteilung des Planvolumens steht in der Tabelle unter &bdquo;davon&ldquo;.</p>
+    $chartAkt
+  </section>
+
+  <section class="card">
+    <h2>Verlauf je Quartal</h2>
+    <p class="desc">Dieselben Kennzahlen je Quartal statt als Jahreswert: So wird sichtbar, ob sich etwas entwickelt oder ein einzelnes Quartal das Jahr pr&auml;gt.
+      Planvolumen und Abdeckung sind je Monat gerechnet, damit angebrochene Quartale (*) vergleichbar bleiben; der laufende Monat z&auml;hlt anteilig.
+      Die Kapazit&auml;t ist die heutige &ndash; wer erst im Laufe des Jahres dazukam, dr&uuml;ckt die fr&uuml;hen Quartale.
+      Sprints z&auml;hlen im Quartal, in dem sie endeten. L&uuml;cken in einer Linie: im Quartal nicht erhoben.</p>
+    <div class="grid2">
+      <div><h3 class="chart-h">Geliefertes Planvolumen je Monat ($normHinweis)</h3>$chartQPlan</div>
+      <div><h3 class="chart-h">Sch&auml;tzgenauigkeit (gestrichelt: 100 % = punktgenau)</h3>$chartQAcc</div>
+      <div><h3 class="chart-h">Abdeckung der Arbeitszeit</h3>$chartQCov</div>
+      $sprintQuartal
+    </div>
+  </section>
 
   <section class="card">
     <h2>Erledigte Aufgaben pro Monat <span style="font-size:13px;color:var(--muted);font-weight:400">($normHinweis)</span></h2>
@@ -1287,7 +2001,7 @@ Write-Host "======================" -ForegroundColor Cyan
 
 # Geteilte Basis
 $monthList  = Get-MonthList -Count $Months
-$doneStates = @('Closed','Done','Resolved','Completed','Geschlossen','Erledigt','Behoben','Abgeschlossen','Fertig')
+$doneStates = $script:DoneStates
 $genDate    = (Get-Date).ToString('dd.MM.yyyy HH:mm', $deDE)
 $periodTxt  = "$($periodFrom.ToString('dd.MM.yyyy', $deDE)) &ndash; $($periodTo.ToString('dd.MM.yyyy', $deDE))"
 
@@ -1313,6 +2027,31 @@ if ($wantCompare) {
             Write-Host "Lade Daten von $base (Teamvergleich) ..." -ForegroundColor Gray
         }
         $kontoTeam = @{}   # Konto -> Team, um Doppelmitgliedschaften zu erkennen
+        # Sprintbaum je Team (SprintPath, z.B. 'Teams\Enigma'); im Demo-Modus einer je Team erfunden.
+        $sprintPfadVon = {
+            param($t, [string]$Name)
+            if ($t -isnot [string] -and $t.SprintPath) { [string]$t.SprintPath } elseif ($Demo) { "Demo\$Name" } else { '' }
+        }
+        $alleSprintPfade = @(@(for ($i = 0; $i -lt $Teams.Count; $i++) {
+            $t = $Teams[$i]
+            if ($t -isnot [string] -and $t.Skip) { continue }
+            $nm = if ($t -is [string]) { $t } elseif ($t.Name) { [string]$t.Name } else { "Team $($i + 1)" }
+            & $sprintPfadVon $t $nm
+        }) | Where-Object { $_ })
+        # Historie und Sprint-Zeitplan einmal fuer alle Teams (-WithHistory): ein Durchgang statt je Team.
+        $historie = $null; $iterIndex = $null; $zeitplan = @(); $wiederOffen = $null
+        if ($WithHistory -and -not $Demo) {
+            # Einen Monat Vorlauf, damit der Stand am Beginn der ersten Sprints bekannt ist
+            $historieAb  = $periodFrom.AddMonths(-1)
+            $historie    = Get-TaskRevisions -Base $base -Proj $Project -From $historieAb -ApiVer $ApiVersion
+            $wiederOffen = Get-ReopenedIds -Revisions $historie -From $periodFrom
+            $iterIndex   = Get-IterationIndex -Revisions $historie
+            $projekte = @($alleSprintPfade | ForEach-Object { ($_ -split '\\')[0] } | Where-Object { $_ } | Select-Object -Unique)
+            $zeitplan = @(foreach ($p in $projekte) {
+                try { Get-IterationSchedule -Base $base -Proj $p -ApiVer $ApiVersion }
+                catch { Write-Warning "Sprint-Zeitplan von '$p' nicht ladbar ($($_.Exception.Message))." }
+            })
+        }
         $teamNr = 0
         foreach ($t in $Teams) {
             $teamNr++
@@ -1326,6 +2065,7 @@ if ($wantCompare) {
                 Write-Host "  $tName wird ausgelassen: $($t.Skip)" -ForegroundColor DarkGray
                 continue
             }
+            $sprintPfad = & $sprintPfadVon $t $tName
             $members = @()
             if ($Demo) {
                 # Vorgegebene Mitglieder (Name, Rolle, Stunden) uebernehmen, sonst erfinden -
@@ -1342,7 +2082,7 @@ if ($wantCompare) {
                         Hours = if ($v) { Get-MemberHours $v $stdErfunden } else { $stdErfunden }
                         Role  = if ($v) { [string]$v.Role } else { '' }
                         Account = "demo$teamNr$k"
-                        WorkItems  = New-DemoWorkItems  -Months $Months -Seed $seed       -IdOffset $offset
+                        WorkItems  = New-DemoWorkItems  -Months $Months -Seed $seed       -IdOffset $offset -SprintPath $sprintPfad
                         Changesets = New-DemoChangesets -Months $Months -Seed ($seed + 5) -IdOffset $offset
                     }
                 }
@@ -1382,10 +2122,30 @@ if ($wantCompare) {
                 $konten = @($members | ForEach-Object { $_.Account } | Where-Object { $_ })
                 Add-HandoverInfo -Items $alleWi -Ownership (Get-ItemOwnership -Base $base -ApiVer $ApiVersion -Ids $estIds) -TeamAccounts $konten
             }
-            $tm = New-TeamMetrics -Name $tName -MemberData $members -MonthList $monthList -DoneStates $doneStates -FteHours $FteHours -WithMemberMetrics:$ShowMembers
+            $teamWiederOffen = if ($Demo) { New-DemoReopened -Items @($members | ForEach-Object { $_.WorkItems }) -Seed (4242 + $teamNr) } else { $wiederOffen }
+            $tm = New-TeamMetrics -Name $tName -MemberData $members -MonthList $monthList -DoneStates $doneStates -FteHours $FteHours -WithMemberMetrics:$ShowMembers -PeriodFrom $periodFrom -Reopened $teamWiederOffen
+            if ($tm.DoneBeforePeriod -gt 0) {
+                Write-Host "     $($tm.DoneBeforePeriod) Aufgaben vor dem Zeitraum geschlossen und nur nachtraeglich geaendert - nicht gezaehlt." -ForegroundColor DarkGray
+            }
             # Wer zum Team gehoert, aber bewusst nicht zur Kapazitaet zaehlt - im Bericht offenlegen.
             $nichtGezaehlt = if ($t -isnot [string] -and $t.NotCounted) { @($t.NotCounted | ForEach-Object { [string]$_ }) } else { @() }
             $tm | Add-Member NotCounted $nichtGezaehlt -Force
+            # Sprints: wo die Arbeit des Teams liegt, wie verlaesslich es plant, wie viel Sprintarbeit andere leisten
+            if ($sprintPfad) {
+                $tm | Add-Member SprintPath $sprintPfad -Force
+                $tm | Add-Member SprintShare (Get-SprintShare -Items $tm.DoneItems -OwnPath $sprintPfad -OtherPaths $alleSprintPfade) -Force
+                if ($Demo) {
+                    $tm | Add-Member SprintStats (New-DemoSprintStats -Months $Months -Seed (777 + $teamNr)) -Force
+                    $fremdAnteil = 0.05 + 0.04 * ($teamNr % 4)
+                    $baum = $tm.SprintShare.Own / (1 - $fremdAnteil)
+                    $tm | Add-Member SprintForeign ([pscustomobject]@{ TreeHours = $baum; ForeignHours = $baum - $tm.SprintShare.Own; ForeignPct = 100 * $fremdAnteil }) -Force
+                } elseif ($historie) {
+                    $tm | Add-Member SprintStats (Get-SprintStats -Revisions $historie -Index $iterIndex -Schedule $zeitplan -SprintPath $sprintPfad -From $periodFrom -To $periodTo -HistoryFrom $historieAb) -Force
+                    if (-not $tm.SprintStats) { Write-Warning "Keine im Zeitraum abgeschlossenen Sprints unter '$sprintPfad' gefunden." }
+                    $konten = @($members | ForEach-Object { $_.Account } | Where-Object { $_ })
+                    $tm | Add-Member SprintForeign (Get-SprintForeignHours -Revisions $historie -Index $iterIndex -SprintPath $sprintPfad -TeamAccounts $konten -From $periodFrom) -Force
+                }
+            }
             $cmp += $tm
         }
         if ($cmp.Count -eq 0) { throw "Alle Teams sind ausgelassen (Skip) - es bleibt nichts zu vergleichen." }
@@ -1400,7 +2160,8 @@ if ($wantCompare) {
             @{ Name = 'Entwickler C (30 h)';     Hours = 30; S1 = 555; S2 = 666 }
         )
         foreach ($d in $demoLeute) {
-            $m = Get-DevMetrics -Name $d.Name -WorkItems (New-DemoWorkItems -Months $Months -Seed $d.S1) -Changesets (New-DemoChangesets -Months $Months -Seed $d.S2) -MonthList $monthList -DoneStates $doneStates
+            $wiDemo = New-DemoWorkItems -Months $Months -Seed $d.S1
+            $m = Get-DevMetrics -Name $d.Name -WorkItems $wiDemo -Changesets (New-DemoChangesets -Months $Months -Seed $d.S2) -MonthList $monthList -DoneStates $doneStates -PeriodFrom $periodFrom -Reopened (New-DemoReopened -Items $wiDemo -Seed $d.S1)
             $m | Add-Member Hours $d.Hours -Force
             $cmp += $m
         }
@@ -1411,6 +2172,11 @@ if ($wantCompare) {
         $base = $CollectionUrl.TrimEnd('/')
         $projLabel = if ($Project) { $Project } else { 'Alle Projekte (Collection)' }
         Write-Host "Lade Daten von $base (Vergleich) ..." -ForegroundColor Gray
+        $wiederOffen = $null
+        if ($WithHistory) {
+            $historie    = Get-TaskRevisions -Base $base -Proj $Project -From $periodFrom.AddMonths(-1) -ApiVer $ApiVersion
+            $wiederOffen = Get-ReopenedIds -Revisions $historie -From $periodFrom
+        }
         foreach ($d in $Developers) {
             $nm = if ($d.Name) { $d.Name } elseif ($d.AssignedTo) { $d.AssignedTo } else { $d.Tfvc }
             $as = if ($d.AssignedTo) { $d.AssignedTo } else { '@Me' }
@@ -1425,13 +2191,13 @@ if ($wantCompare) {
             }
             try { $cs = Get-ChangesetData -Base $base -Author $tf -From $periodFrom -To $periodTo -ApiVer $ApiVersion -WithFiles:$IncludeChangesetFiles }
             catch { Write-Warning "Changesets fuer $nm nicht ladbar ($($_.Exception.Message))."; $cs = @() }
-            $m = Get-DevMetrics -Name $nm -WorkItems $wi -Changesets $cs -MonthList $monthList -DoneStates $doneStates
+            $m = Get-DevMetrics -Name $nm -WorkItems $wi -Changesets $cs -MonthList $monthList -DoneStates $doneStates -PeriodFrom $periodFrom -Reopened $wiederOffen
             $m | Add-Member Hours $hrs -Force
             $cmp += $m
         }
     }
     $css = Get-ReportCss
-    $bodyInner = Build-CompareBody $cmp $monthList $FteHours -AfterTable (Build-LimitationsSection $Limitations)
+    $bodyInner = Build-CompareBody $cmp $monthList $FteHours -AfterTable (Build-LimitationsSection $Limitations) -WorkDaysPerYear $WorkDaysPerYear
     $namenTxt = (($cmp | ForEach-Object { "<b>$(Esc $_.Name)</b>" }) -join ' &middot; ')
     $echtParam = if ($wantTeams) { '-Teams' } else { '-Developers' }
     $demoNote = if ($Demo) { "<div class='note'><b>Demo-Modus:</b> Beispieldaten zur Veranschaulichung. F&#252;r echte Zahlen ohne -Demo, mit $echtParam, ausf&#252;hren.</div>" } else { "" }
@@ -1479,10 +2245,12 @@ if ($wantCompare) {
     $spalte1 = if ($wantTeams) { 'Team' } else { 'Entwickler' }
     $breite = [math]::Max(12, (($cmp | ForEach-Object { $_.Name.Length } | Measure-Object -Maximum).Maximum))
     $kopfExtra = if ($wantTeams) { ' {0} {1}' -f 'Pers.'.PadLeft(5), 'VZAe'.PadLeft(5) } else { '' }
-    Write-Host ("  {0}{1} {2} {3} {4} {5}" -f $spalte1.PadRight($breite), $kopfExtra, 'h/Wo'.PadLeft(5), 'erledigt'.PadLeft(9), 'Genauigk.'.PadLeft(10), 'Changesets'.PadLeft(11)) -ForegroundColor DarkGray
+    Write-Host ("  {0}{1} {2} {3} {4} {5} {6}" -f $spalte1.PadRight($breite), $kopfExtra, 'h/Wo'.PadLeft(5), 'Abdeck.'.PadLeft(8), 'erledigt'.PadLeft(9), 'Genauigk.'.PadLeft(10), 'Changesets'.PadLeft(11)) -ForegroundColor DarkGray
     foreach ($m in $cmp) {
         $extra = if ($wantTeams) { ' {0} {1}' -f ([string]$m.MemberCount).PadLeft(5), (fmt $m.Fte 1).PadLeft(5) } else { '' }
-        $zeile = "  {0}{1} {2} {3} {4} {5}" -f $m.Name.PadRight($breite), $extra, (fmt $m.Hours 0).PadLeft(5), ([string]$m.DoneCount).PadLeft(9), ((fmt $m.Accuracy 0) + ' %').PadLeft(10), ([string]$m.CsTotal).PadLeft(11)
+        $abdeckung = Get-Pct $m.BookedHours $m.Capacity
+        $abdTxt = if ($null -ne $abdeckung) { (fmt $abdeckung 0) + ' %' } else { '-' }
+        $zeile = "  {0}{1} {2} {3} {4} {5} {6}" -f $m.Name.PadRight($breite), $extra, (fmt $m.Hours 0).PadLeft(5), $abdTxt.PadLeft(8), ([string]$m.DoneCount).PadLeft(9), ((fmt $m.Accuracy 0) + ' %').PadLeft(10), ([string]$m.CsTotal).PadLeft(11)
         if ($m.Solo) {
             $soloTxt = if ($wantTeams) { 'nur im Team' } else { 'allein' }
             $zeile += "   $soloTxt $((fmt $m.Solo.Accuracy 0)) % (fremd $((fmt $m.Solo.ForeignHours 0)) h)"
@@ -1529,11 +2297,18 @@ if ($Demo) {
 # Kennzahlen berechnen
 # ---------------------------------------------------------------------------
 
-$doneStates = @('Closed','Done','Resolved','Completed','Geschlossen','Erledigt','Behoben','Abgeschlossen','Fertig')
+$doneStates = $script:DoneStates
+# Effektives Abschlussdatum je Vorgang (Closed, sonst letzte Aenderung)
+foreach ($it in $workItems) {
+    $it | Add-Member -NotePropertyName Done -NotePropertyValue ($doneStates -contains $it.State) -Force
+    $eff = if ($it.Closed) { $it.Closed } else { $it.Changed }
+    $it | Add-Member -NotePropertyName DoneDate -NotePropertyValue $eff -Force
+}
 # Nur die gebuchte Ebene, sonst zaehlt jede Stunde doppelt (siehe Select-BookedItems).
 # $workItems bleibt vollstaendig fuer Kennzahlen ohne Aufwandsbezug.
 $bookedItems = Select-BookedItems -Items $workItems
-$doneItems = @($bookedItems | Where-Object { $doneStates -contains $_.State })
+# Erledigt = im Zeitraum abgeschlossen (siehe Get-DevMetrics)
+$doneItems = @($bookedItems | Where-Object { $doneStates -contains $_.State -and $_.DoneDate -and $_.DoneDate -ge $periodFrom })
 $openItems = @($bookedItems | Where-Object { $doneStates -notcontains $_.State -and $script:RemovedStates -notcontains $_.State })
 
 # 1) Geplant vs. tatsaechlich - nur abgeschlossene Aufgaben mit Plan und Ist (siehe Get-DevMetrics)
@@ -1549,13 +2324,6 @@ $soloStats = Get-SoloStats -EstItems $estItems
 $deviations = $estItems | Where-Object { $_.Completed -gt 0 } |
     Select-Object *, @{n='Diff';e={ $_.Completed - $_.Original }} |
     Sort-Object { [math]::Abs($_.Diff) } -Descending | Select-Object -First 8
-
-# Effektives Abschlussdatum je erledigter Aufgabe (Closed, sonst letzte Aenderung)
-foreach ($it in $workItems) {
-    $it | Add-Member -NotePropertyName Done -NotePropertyValue ($doneStates -contains $it.State) -Force
-    $eff = if ($it.Closed) { $it.Closed } else { $it.Changed }
-    $it | Add-Member -NotePropertyName DoneDate -NotePropertyValue $eff -Force
-}
 
 # 2) Termintreue
 $onTime = 0; $late = 0
@@ -1737,7 +2505,7 @@ $soloHtml
   <section class="card">
     <h2>Alle Aufgaben im Detail</h2>
     <p class="desc">$($workItems.Count) Vorg&#228;nge im Zeitraum &#252;ber alle Vorgangsarten, neueste zuerst.
-    In die Aufwandskennzahlen gehen davon <b>$($bookedItems.Count)</b> ein &#8211; $(Esc (Get-TypeScopeNote))</p>
+    In die Aufwandskennzahlen gehen davon <b>$($bookedItems.Count)</b> ein &#8211; $(Get-TypeScopeNote)</p>
     <div class="scroll">
       <table>
         <thead><tr><th>ID</th><th>Projekt</th><th>Typ</th><th>Titel</th><th>Status</th><th class="num">Plan (h)</th><th class="num">Ist (h)</th><th>Abgeschlossen</th></tr></thead>

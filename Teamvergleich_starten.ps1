@@ -24,6 +24,7 @@ $teams = @(foreach ($t in @($cfg.Teams)) {
     if ($t.Skip) { @{ Name = [string]$t.Name; Skip = [string]$t.Skip }; continue }
     @{
         Name       = [string]$t.Name
+        SprintPath = [string]$t.SprintPath
         NotCounted = @(@($t.NotCounted) | Where-Object { $_ } | ForEach-Object { [string]$_ })
         Members    = @(foreach ($m in @($t.Members)) {
             @{ Name = [string]$m.Name; AssignedTo = [string]$m.Name; Tfvc = [string]$m.Konto; Hours = [double]$m.Hours; Role = [string]$m.Rolle }
@@ -43,6 +44,9 @@ $params = @{
     Teams         = $teams
     Note          = [string]$cfg.Note
     Limitations   = @($cfg.Limitations)
+    # Historie fuer Wiedereroeffnungen und Sprint-Verlaesslichkeit; "WithHistory": false spart gut zwei Minuten
+    WithHistory   = if ($null -ne $cfg.WithHistory) { [bool]$cfg.WithHistory } else { $true }
+    WorkDaysPerYear = if ($cfg.WorkDaysPerYear) { [double]$cfg.WorkDaysPerYear } else { 223 }
     OutFile       = $out
     ShowMembers   = [bool]$ShowMembers
     Open          = [bool]$Open
