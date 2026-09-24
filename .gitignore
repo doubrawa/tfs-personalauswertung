@@ -1,11 +1,8 @@
-# Generierte Reports (enthalten echte Projekt-/Personendaten!) - NICHT docs/ (Frontend)
-Personalauswertung_*.html
-Entwicklervergleich_*.html
-Teamvergleich_*.html
-Personalgespraech_*.html
+# Generierte Berichte und alle anderen HTML-Dateien im Projektordner (enthalten echte Daten).
+# Nur das Wurzelverzeichnis - docs/ (Frontend) bleibt versioniert.
+/*.html
 # Lokale Teamvergleich-Konfiguration (Namen, Rollen, Wochenstunden)
 Teamvergleich.config.json
-*_Demo_*.html
 
 # Anmeldedaten / Secrets
 tfs_cred.xml

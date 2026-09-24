@@ -294,12 +294,13 @@ function rng(seed) { let s = seed >>> 0; return () => { s = (s * 1664525 + 10139
 
 function demoDevelopers() {
   return [
-    { tfvc: 'DEMO\\keil', display: 'Eugen Keil', count: 224 },
-    { tfvc: 'DEMO\\skibbe', display: 'Kirsten Skibbe', count: 122 },
-    { tfvc: 'DEMO\\pape', display: 'Patrick Pape', count: 102 },
-    { tfvc: 'DEMO\\theuner', display: 'Jari Theuner', count: 120 },
-    { tfvc: 'DEMO\\desoi', display: 'Daniel Desoi', count: 155 },
-    { tfvc: 'DEMO\\doubrawa', display: 'Juergen Doubrawa', count: 244 },
+    // Erfundene Namen und Zahlen - Demo-Daten duerfen keine echten Personen zeigen.
+    { tfvc: 'DEMO\\entwickler.a', display: 'Entwickler A', count: 230 },
+    { tfvc: 'DEMO\\entwickler.b', display: 'Entwickler B', count: 180 },
+    { tfvc: 'DEMO\\entwickler.c', display: 'Entwickler C', count: 150 },
+    { tfvc: 'DEMO\\entwickler.d', display: 'Entwickler D', count: 130 },
+    { tfvc: 'DEMO\\entwickler.e', display: 'Entwickler E', count: 110 },
+    { tfvc: 'DEMO\\entwickler.f', display: 'Entwickler F', count: 90 },
   ].sort((a, b) => b.count - a.count);
 }
 
