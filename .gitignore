@@ -3,6 +3,8 @@ Personalauswertung_*.html
 Entwicklervergleich_*.html
 Teamvergleich_*.html
 Personalgespraech_*.html
+# Lokale Teamvergleich-Konfiguration (Namen, Rollen, Wochenstunden)
+Teamvergleich.config.json
 *_Demo_*.html
 
 # Anmeldedaten / Secrets
