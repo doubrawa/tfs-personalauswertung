@@ -752,6 +752,8 @@ td.win{background:#dcfce7;color:#166534;font-weight:700}
 td.win .sub{color:#3f8f5b}
 .empty{color:var(--muted);text-align:center;padding:18px}
 .scroll{max-height:520px;overflow:auto;border:1px solid var(--line);border-radius:10px}
+/* Vergleichstabelle: nur seitlich scrollen, wenn viele Spalten nicht passen - nie in der Hoehe abschneiden. */
+.hscroll{overflow-x:auto}
 .scroll table thead th{position:sticky;top:0;background:var(--card)}
 footer{color:var(--muted);font-size:12px;text-align:center;margin-top:24px}
 .note{background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;border-radius:10px;padding:10px 14px;font-size:13px;margin-bottom:20px}
@@ -880,7 +882,8 @@ function New-TeamMetrics {
     $m | Add-Member MemberCount $count -Force
     $m | Add-Member Fte $fte -Force
     $m | Add-Member Members $members -Force
-    $m | Add-Member Subtitle "$personTxt &middot; $(fmt $hours 0) h/Woche &middot; $(fmt $fte 1) VZ&#196;" -Force
+    # Geschuetzte Leerzeichen innerhalb der Angaben, damit der Kopf nur an den Punkten umbricht.
+    $m | Add-Member Subtitle "$($personTxt -replace ' ', '&nbsp;') &middot; $(fmt $hours 0)&nbsp;h/Woche &middot; $(fmt $fte 1)&nbsp;VZ&#196;" -Force
     return $m
 }
 
@@ -1095,7 +1098,7 @@ function Build-CompareBody {
       Gr&#252;n = der jeweils g&#252;nstigste Wert; bei Gleichstand wird nichts hervorgehoben.
       <br>$(Esc (Get-TypeScopeNote))
     </p>
-    <div class="scroll">
+    <div class="hscroll">
     <table class="cmp">
       <thead><tr><th>Kennzahl</th>$kopfZellen</tr></thead>
       <tbody>$tableRows</tbody>
