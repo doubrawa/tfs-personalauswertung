@@ -527,11 +527,15 @@ function New-DemoChangesets {
         $count = $rnd.Next(4, 20)
         for ($k = 0; $k -lt $count; $k++) {
             $id++
+            $datum = (Get-Date).AddMonths(-$m).AddDays($rnd.Next(0, 27))
+            # Zufallszahl immer ziehen, damit dieselbe Saat dieselben Daten liefert; Dateien aber nur
+            # ausweisen, wenn sie wie im Echtbetrieb per -IncludeChangesetFiles angefordert wurden.
+            $dateien = $rnd.Next(1, 15)
             $list += [pscustomobject]@{
                 Id      = $id
-                Date    = (Get-Date).AddMonths(-$m).AddDays($rnd.Next(0, 27))
+                Date    = $datum
                 Comment = 'Fix/Feature commit'
-                Files   = $rnd.Next(1, 15)
+                Files   = if ($IncludeChangesetFiles) { $dateien } else { $null }
             }
         }
     }
@@ -1011,7 +1015,7 @@ function Build-CompareBody {
         @{ label = 'Termintreue';             sel = { param($m) $m.TermintreuePct }; t = 'pct'; norm = $false; better = 'high' },
         @{ label = 'Projekte/Kunden';         sel = { param($m) $m.ProjectCount };   t = 'int'; norm = $false; better = 'none' },
         @{ label = 'Changesets';              sel = { param($m) $m.CsTotal };        t = 'int'; norm = $true;  better = 'high' },
-        @{ label = 'Ge&#228;nderte Dateien';  sel = { param($m) $m.FilesTotal };     t = 'int'; norm = $true;  better = 'high' }
+        @{ label = 'Ge&#228;nderte Dateien';  sel = { param($m) $m.FilesTotal };     t = 'int'; norm = $true;  better = 'high'; nurWennErhoben = $true }
     )
 
     # Nur mit -WithHandovers vorhanden: dieselbe Kennzahl ohne uebernommene Aufgaben.
@@ -1039,6 +1043,13 @@ function Build-CompareBody {
         ) + $rowsDef
     }
 
+    # Zeilen, deren Werte nur mit einem eigenen Schalter erhoben werden (Dateien: -IncludeChangesetFiles),
+    # ausblenden, wenn ueberall 0 steht - eine Zeile voller Nullen liest sich als "niemand hat etwas getan".
+    $rowsDef = @($rowsDef | Where-Object {
+        $row = $_
+        if (-not $row.nurWennErhoben) { return $true }
+        @($cmp | Where-Object { [double](& $row.sel $_) -ne 0 }).Count -gt 0
+    })
     $tableRows = ($rowsDef | ForEach-Object {
         $row = $_
         $roh  = @(for ($i = 0; $i -lt $cmp.Count; $i++) { [double](& $row.sel $cmp[$i]) })
