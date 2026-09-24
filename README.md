@@ -125,6 +125,20 @@ nachvollziehen. Leistungswerte je Person erscheinen erst mit `-ShowMembers`.
 Das Skript warnt, wenn jemand in zwei Teams steht (seine Arbeit zählte doppelt) und
 wenn ein Team nur ein Mitglied hat (dort ist der Vergleich ein Personenvergleich).
 
+**Wochenstunden** fehlen im TFS. Ohne `Hours` gilt `-FteHours` (Standard 40). `Hours=0`
+ist erlaubt und nimmt jemanden aus der Kapazität, ohne ihn aus dem Team zu streichen —
+etwa eine koordinierende Rolle, die selbst kaum Aufgaben bucht. Seine Vorgänge zählen
+weiter zum Team.
+
+**Teams auslassen:** Ein Team mit `Skip='<Begründung>'` wird nicht abgefragt und nicht
+verglichen, erscheint im Bericht aber mit Begründung unter „Nicht im Vergleich". Sinnvoll
+für ein Team, das seine Zeit nicht in TFS-Aufgaben führt – seine Kennzahlen sähen aus,
+als hätte es nichts getan:
+
+```powershell
+@{ Name='Logistik'; Skip='Führt seine Arbeitszeit nicht in TFS-Aufgaben.'; Members=@( ... ) }
+```
+
 ## Parameter (Auswahl)
 
 | Parameter | Bedeutung | Standard |

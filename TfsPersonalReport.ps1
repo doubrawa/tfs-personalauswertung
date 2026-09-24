@@ -852,6 +852,17 @@ function Get-DevMetrics {
 # Teams
 # ---------------------------------------------------------------------------
 
+function Get-MemberHours {
+    <#
+      Wochenstunden eines Eintrags. 0 ist ein gueltiger Wert (jemand gehoert zum Team, zaehlt aber
+      nicht zur Entwicklungskapazitaet) - "if ($d.Hours)" haette die 0 als fehlend gelesen.
+    #>
+    param($Entry, [double]$Default)
+    if ($Entry -is [hashtable] -and $Entry.ContainsKey('Hours') -and $null -ne $Entry.Hours) { return [double]$Entry.Hours }
+    if ($Entry -isnot [hashtable] -and $null -ne $Entry.Hours) { return [double]$Entry.Hours }
+    return $Default
+}
+
 function Get-MemberAccount {
     <#  Kontoname eines Teammitglieds, wie ihn die Revisionshistorie fuehrt ("jdoe").  #>
     param($Member)
@@ -1187,6 +1198,7 @@ if ($wantTeams) {
 $wantCompare = $wantTeams -or ($Developers -and $Developers.Count -ge 2) -or ($Demo -and $Compare)
 if ($wantCompare) {
     $cmp = @()
+    $ausgelassen = @()
     $berichtName = 'Entwicklervergleich'
     if ($wantTeams) {
         Write-Host "[Teamvergleich]" -ForegroundColor Yellow
@@ -1201,6 +1213,14 @@ if ($wantCompare) {
             $teamNr++
             # Im Demo-Modus genuegen Teamnamen (-Demo -Teams 'A','B'); die Mitglieder werden erzeugt.
             $tName = if ($t -is [string]) { $t } elseif ($t.Name) { [string]$t.Name } else { "Team $teamNr" }
+            # Ausgelassene Teams (Skip = Begruendung): nicht abfragen, aber im Bericht nennen -
+            # sonst fragt sich der Leser, wo das Team geblieben ist.
+            if ($t -isnot [string] -and $t.Skip) {
+                $anzahl = if ($t.Members) { @($t.Members).Count } else { 0 }
+                $ausgelassen += [pscustomobject]@{ Name = $tName; Grund = [string]$t.Skip; Personen = $anzahl }
+                Write-Host "  $tName wird ausgelassen: $($t.Skip)" -ForegroundColor DarkGray
+                continue
+            }
             $members = @()
             if ($Demo) {
                 $anz = if ($t -isnot [string] -and $t.Members) { @($t.Members).Count } else { 2 + ($teamNr % 3) }
@@ -1221,7 +1241,7 @@ if ($wantCompare) {
                     $nm  = if ($d.Name) { $d.Name } elseif ($d.AssignedTo) { $d.AssignedTo } else { $d.Tfvc }
                     $as  = if ($d.AssignedTo) { $d.AssignedTo } else { '@Me' }
                     $tf  = if ($d.Tfvc) { $d.Tfvc } else { $as }
-                    $hrs = if ($d.Hours) { [double]$d.Hours } else { $FteHours }
+                    $hrs = Get-MemberHours $d $FteHours
                     Write-Host "  $tName / $nm  (AssignedTo=$as, TFVC=$tf, $hrs h/Woche)" -ForegroundColor DarkGray
                     if ($WithHandovers -and -not $d.Tfvc -and -not $d.Account) {
                         Write-Warning "$nm hat kein Tfvc-Konto. Mit -WithHandovers zaehlen seine Buchungen auf Aufgaben von Teamkollegen dann als teamfremd."
@@ -1251,6 +1271,7 @@ if ($wantCompare) {
             }
             $cmp += New-TeamMetrics -Name $tName -MemberData $members -MonthList $monthList -DoneStates $doneStates -FteHours $FteHours -WithMemberMetrics:$ShowMembers
         }
+        if ($cmp.Count -eq 0) { throw "Alle Teams sind ausgelassen (Skip) - es bleibt nichts zu vergleichen." }
         $projLabel = if ($Demo) { 'Demo-Teamvergleich' } elseif ($Project) { $Project } else { 'Alle Projekte (Collection)' }
         $berichtName = 'Teamvergleich'
     } elseif ($Demo) {
@@ -1277,7 +1298,7 @@ if ($wantCompare) {
             $nm = if ($d.Name) { $d.Name } elseif ($d.AssignedTo) { $d.AssignedTo } else { $d.Tfvc }
             $as = if ($d.AssignedTo) { $d.AssignedTo } else { '@Me' }
             $tf = if ($d.Tfvc) { $d.Tfvc } else { $as }
-            $hrs = if ($d.Hours) { [double]$d.Hours } else { $FteHours }
+            $hrs = Get-MemberHours $d $FteHours
             Write-Host "  Entwickler: $nm  (AssignedTo=$as, TFVC=$tf, $hrs h/Woche)" -ForegroundColor DarkGray
             $wi = Get-WorkItemData -Base $base -Proj $Project -Days $days -ApiVer $ApiVersion -AssignedTo $as
             if ($WithHandovers) {
@@ -1297,6 +1318,14 @@ if ($wantCompare) {
     $namenTxt = (($cmp | ForEach-Object { "<b>$(Esc $_.Name)</b>" }) -join ' &middot; ')
     $echtParam = if ($wantTeams) { '-Teams' } else { '-Developers' }
     $demoNote = if ($Demo) { "<div class='note'><b>Demo-Modus:</b> Beispieldaten zur Veranschaulichung. F&#252;r echte Zahlen ohne -Demo, mit $echtParam, ausf&#252;hren.</div>" } else { "" }
+    $skipNote = ''
+    if ($ausgelassen.Count -gt 0) {
+        $punkte = ($ausgelassen | ForEach-Object {
+            $wer = if ($_.Personen) { " ($($_.Personen) Personen)" } else { '' }
+            "<li><b>$(Esc $_.Name)</b>$($wer): $(Esc $_.Grund)</li>"
+        }) -join ''
+        $skipNote = "<div class='note'><b>Nicht im Vergleich:</b><ul style='margin:6px 0 0 18px;padding:0'>$punkte</ul></div>"
+    }
     $html = @"
 <!DOCTYPE html>
 <html lang="de">
@@ -1310,6 +1339,7 @@ if ($wantCompare) {
     <div class="meta">$namenTxt &nbsp;|&nbsp; Projekt: <b>$($projLabel)</b> &nbsp;|&nbsp; Zeitraum: <b>$periodTxt</b> ($Months Monate) &nbsp;|&nbsp; erstellt am $genDate</div>
   </header>
   $demoNote
+  $skipNote
   $bodyInner
   <footer>Erstellt mit TfsPersonalReport.ps1 &middot; $genDate &middot; Tipp: Im Browser mit Strg+P als PDF speichern.</footer>
 </div>
