@@ -314,6 +314,12 @@ Zusätzlich zum PowerShell-Skript gibt es eine Weboberfläche: TFS-Adresse einge
 Der Report (faire, auf Vollzeit normierte Kennzahlen + Monatsdiagramme) erscheint direkt
 auf der Seite.
 
+Wie das PowerShell-Skript zählt die Weboberfläche Aufwände nur auf der **gebuchten
+Vorgangsart** (Feld „Gebuchte Vorgangsart", Standard `Aufgabe`, englische Vorlagen `Task`) –
+User Storys und Fehler tragen nur die Summe ihrer Aufgaben und würden doppelt zählen. „Alle
+Vorgangsarten zählen" hebt den Filter auf. Kommt der eingetragene Typ nicht vor, nennt der
+Bericht die vorhandenen Typen.
+
 Aufbau (zwei Teile):
 - **`docs/`** – statisches Frontend (HTML/CSS/JS), für **GitHub Pages** geeignet.
 - **`server/`** – kleiner **Proxy-Backend** (Node, abhängigkeitsfrei).

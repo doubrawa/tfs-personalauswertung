@@ -190,6 +190,35 @@ async function fetchChangesets(cfg, author, fromDate, toDate, withFiles) {
 const DONE_STATES = ['Closed', 'Done', 'Resolved', 'Completed', 'Geschlossen', 'Erledigt', 'Behoben', 'Abgeschlossen', 'Fertig'];
 // Verworfene Vorgaenge: weder erledigt noch offen.
 const REMOVED_STATES = ['Removed', 'Entfernt'];
+// Vorgangsart, auf die Zeit gebucht wird. Wie im PowerShell-Werkzeug (-BookedType).
+const DEFAULT_BOOKED_TYPE = 'Aufgabe';
+
+/*
+ * Aufwandsfelder werden im TFS auf den Elternvorgang hochgerechnet: Eine User Story oder ein
+ * Fehlerbericht traegt die Summe seiner Unteraufgaben. Gebucht wird aber nur auf der untersten
+ * Ebene. Wer beide Ebenen in dieselbe Summe wirft, zaehlt jede Stunde zweimal - deshalb zaehlen
+ * alle Aufwandskennzahlen nur Vorgaenge vom gebuchten Typ. allTypes hebt die Einschraenkung auf.
+ * Heisst der Typ in der Collection anders (englische Vorlagen: 'Task'), waeren sonst stillschweigend
+ * alle Aufwandskennzahlen null - dann gibt es eine Warnung mit den vorhandenen Typen.
+ */
+function selectBooked(items, scope) {
+  if (scope.allTypes) return { items, warning: null };
+  const booked = items.filter((w) => w.type === scope.bookedType);
+  let warning = null;
+  if (!booked.length && items.length) {
+    const present = [...new Set(items.map((w) => w.type))].sort().join(', ');
+    warning = `Kein Vorgang vom Typ „${scope.bookedType}" gefunden. Vorhandene Typen: ${present}. ` +
+      'Unter „Gebuchte Vorgangsart" den Typ eintragen, auf den gebucht wird, oder „Alle Vorgangsarten zählen" wählen.';
+  }
+  return { items: booked, warning };
+}
+
+function bookedScope(body) {
+  return {
+    bookedType: String(body.bookedType || '').trim() || DEFAULT_BOOKED_TYPE,
+    allTypes: !!body.allTypes,
+  };
+}
 
 function median(arr) {
   if (!arr.length) return 0;
@@ -198,11 +227,14 @@ function median(arr) {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
-function computeMetrics(name, hours, workItems, changesets, months) {
+function computeMetrics(name, hours, workItems, changesets, months, scope) {
   const ml = months;
   for (const it of workItems) it.doneDate = it.closed || it.changed;
-  const done = workItems.filter((w) => DONE_STATES.includes(w.state));
-  const open = workItems.filter((w) => !DONE_STATES.includes(w.state) && !REMOVED_STATES.includes(w.state));
+  // Aufwandskennzahlen nur ueber die gebuchte Ebene; workItems bleibt vollstaendig fuer die fachliche
+  // Breite (projectCount) - dort entsteht keine Doppelzaehlung.
+  const { items: booked, warning } = selectBooked(workItems, scope);
+  const done = booked.filter((w) => DONE_STATES.includes(w.state));
+  const open = booked.filter((w) => !DONE_STATES.includes(w.state) && !REMOVED_STATES.includes(w.state));
   // Nur abgeschlossene Aufgaben mit Plan UND Ist: offene sind noch nicht voll gebucht, ungebuchte
   // gar nicht - beide druecken Ist/Plan nach unten, ohne dass jemand schneller war als geschaetzt.
   const est = done.filter((w) => w.original > 0 && w.completed > 0);
@@ -244,8 +276,8 @@ function computeMetrics(name, hours, workItems, changesets, months) {
   const csPerMonth = activeMonths ? csTotal / activeMonths : 0;
 
   return {
-    name, hours,
-    doneCount: done.length, openCount: open.length, total: workItems.length,
+    name, hours, warning,
+    doneCount: done.length, openCount: open.length, total: workItems.length, bookedCount: booked.length,
     planned, actual, accuracy, budgetPct, estCount: est.length,
     onTime, late, termintreuePct, projectCount,
     csTotal, filesTotal, avgFiles, csPerMonth,
@@ -273,7 +305,8 @@ function demoDevelopers() {
 
 function demoData(months, seed) {
   const r = rng(seed);
-  const types = ['Task', 'Task', 'Bug', 'Bug', 'Feature', 'User Story'];
+  // Typnamen wie in der echten Collection, damit der Demo-Modus denselben Typfilter durchlaeuft.
+  const types = ['Aufgabe', 'Aufgabe', 'Aufgabe', 'Aufgabe', 'Fehler', 'User Story', 'User Story'];
   const projects = ['Produkt Core', 'Mobile', 'Kunde Alpha GmbH', 'Kunde Beta AG', 'Web'];
   const wi = [];
   let id = 41000 + Math.floor(seed % 1000);
@@ -286,7 +319,8 @@ function demoData(months, seed) {
       const closed = new Date(created); closed.setDate(closed.getDate() + 1 + Math.floor(r() * 24));
       const due = new Date(created); due.setDate(due.getDate() + 5 + Math.floor(r() * 15));
       id++;
-      wi.push({ id, title: types[Math.floor(r() * types.length)] + ' #' + id, type: types[Math.floor(r() * types.length)], state: ['Closed', 'Done', 'Resolved'][Math.floor(r() * 3)], created: created.toISOString(), changed: closed.toISOString(), closed: closed.toISOString(), due: due.toISOString(), original: orig, completed: comp, priority: 1 + Math.floor(r() * 4), project: projects[Math.floor(r() * projects.length)] });
+      const type = types[Math.floor(r() * types.length)];
+      wi.push({ id, title: type + ' #' + id, type, state: ['Closed', 'Done', 'Resolved'][Math.floor(r() * 3)], created: created.toISOString(), changed: closed.toISOString(), closed: closed.toISOString(), due: due.toISOString(), original: orig, completed: comp, priority: 1 + Math.floor(r() * 4), project: projects[Math.floor(r() * projects.length)] });
     }
   }
   const cs = [];
@@ -321,13 +355,14 @@ async function handleCompare(body) {
   const toS = to.toISOString().slice(0, 10);
   const devs = (body.developers || []).slice(0, 2);
   if (devs.length < 2 && !body.demo) throw new Error('Bitte zwei Entwickler waehlen.');
+  const scope = bookedScope(body);
 
   const metrics = [];
   if (body.demo) {
     const seeds = [111, 333];
     const hoursArr = [Number((devs[0] && devs[0].hours) || 25), Number((devs[1] && devs[1].hours) || 40)];
     const names = [(devs[0] && devs[0].name) || 'Entwickler A (Teilzeit)', (devs[1] && devs[1].name) || 'Entwickler B (Vollzeit)'];
-    for (let i = 0; i < 2; i++) { const d = demoData(months, seeds[i]); metrics.push(computeMetrics(names[i], hoursArr[i], d.wi, d.cs, ml)); }
+    for (let i = 0; i < 2; i++) { const d = demoData(months, seeds[i]); metrics.push(computeMetrics(names[i], hoursArr[i], d.wi, d.cs, ml, scope)); }
   } else {
     const cfg = tfsCfg(body);
     if (!cfg.base) throw new Error('Bitte TFS-Adresse (Collection-URL) angeben.');
@@ -337,10 +372,12 @@ async function handleCompare(body) {
       let cs = [];
       try { cs = await fetchChangesets(cfg, d.tfvc || d.assignedTo, fromS, toS, !!body.includeFiles); }
       catch (e) { cs = []; }
-      metrics.push(computeMetrics(name, Number(d.hours || fteHours), wItems, cs, ml));
+      metrics.push(computeMetrics(name, Number(d.hours || fteHours), wItems, cs, ml, scope));
     }
   }
-  return { months: ml, fteHours, metrics };
+  // Warnung nur einmal, auch wenn beide Entwickler denselben Typ vermissen
+  const warnings = [...new Set(metrics.map((m) => m.warning).filter(Boolean))];
+  return { months: ml, fteHours, metrics, bookedType: scope.bookedType, allTypes: scope.allTypes, warnings };
 }
 
 // --------------------------------------------------------------------------

@@ -54,4 +54,5 @@ table.tbl td.id{color:var(--muted);white-space:nowrap;font-variant-numeric:tabul
 table.tbl td.over{color:var(--red);font-weight:600}
 table.tbl td.under{color:var(--green);font-weight:600}
 footer{color:var(--muted);font-size:12px;text-align:center;margin-top:22px}
+.note{background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;border-radius:10px;padding:10px 14px;font-size:13px;margin-bottom:18px}
 @media (max-width:780px){.form-grid,.kpis{grid-template-columns:1fr}}

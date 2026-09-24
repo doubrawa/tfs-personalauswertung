@@ -122,7 +122,19 @@ function renderReport(data) {
     return `<tr><td>${esc(r.label)}${extra}</td><td class="num ${ca}">${formatMetric(vA, r.t)}${subA}</td><td class="num ${cb}">${formatMetric(vB, r.t)}${subB}</td></tr>`;
   }).join('');
 
+  // Welche Vorgaenge in die Aufwandskennzahlen eingehen. Ein aelteres Backend liefert bookedType nicht -
+  // dann entfaellt der Hinweis, statt "Typ undefined" zu zeigen.
+  let scopeTxt = '';
+  if (data.allTypes) {
+    scopeTxt = '<br>Alle Vorgangsarten gezählt. Achtung: Aufwände von Elternvorgängen und ihren Unteraufgaben werden dabei doppelt gezählt.';
+  } else if (data.bookedType) {
+    scopeTxt = `<br>Aufwandskennzahlen zählen nur Vorgänge vom Typ „${esc(data.bookedType)}" (${a.bookedCount} von ${a.total} bzw. ${b.bookedCount} von ${b.total} Vorgängen).
+      Elternvorgänge wie User Storys tragen nur die hochgerechnete Summe ihrer Unteraufgaben und würden doppelt zählen.`;
+  }
+  const warnHtml = (data.warnings || []).map((w) => `<div class="note"><b>Hinweis:</b> ${esc(w)}</div>`).join('');
+
   $('report').innerHTML = `
+    ${warnHtml}
     <div class="card">
       <h2>Kennzahlen im Vergleich &ndash; fair nach Arbeitszeit</h2>
       <p class="desc">
@@ -130,7 +142,7 @@ function renderReport(data) {
         <b>${esc(b.name)}</b> ${b.hours} h/Woche (Faktor &times;${fmt(fB, 2)}).
         Output-Kennzahlen (Aufgaben, Changesets, Dateien) sind auf <b>${fmt(fte, 0)}-Std-Vollzeit hochgerechnet</b>;
         der tatsächliche Wert steht klein als „absolut" darunter. Quoten (Genauigkeit, Termintreue) und Stunden bleiben unverändert.
-        Grün = der jeweils günstigere Wert.
+        Grün = der jeweils günstigere Wert.${scopeTxt}
       </p>
       <table class="cmp">
         <thead><tr><th>Kennzahl</th><th class="num">${esc(a.name)}<div class="sub">${a.hours} h/Woche</div></th><th class="num">${esc(b.name)}<div class="sub">${b.hours} h/Woche</div></th></tr></thead>
@@ -179,6 +191,8 @@ $('runCompare').addEventListener('click', async () => {
   const body = Object.assign({}, conn, {
     fteHours: Number($('fteHours').value || 40),
     includeFiles: $('includeFiles').checked,
+    bookedType: $('bookedType').value.trim() || 'Aufgabe',
+    allTypes: $('allTypes').checked,
     developers: [
       { name: optA.dataset.display, assignedTo: optA.dataset.display, tfvc: optA.value, hours: Number($('hoursA').value || 40) },
       { name: optB.dataset.display, assignedTo: optB.dataset.display, tfvc: optB.value, hours: Number($('hoursB').value || 40) },

@@ -69,7 +69,12 @@
       <label>Vollzeit-Basis (h) f&uuml;r Normierung
         <input id="fteHours" type="number" value="40" min="1" max="80">
       </label>
+      <label>Gebuchte Vorgangsart
+        <input id="bookedType" type="text" value="Aufgabe">
+        <small>Nur auf diesem Typ wird Zeit gebucht. User Storys und Fehler tragen die Summe ihrer Aufgaben und w&uuml;rden doppelt z&auml;hlen. Englische Vorlagen: Task.</small>
+      </label>
       <label class="check"><input id="includeFiles" type="checkbox"> Ge&auml;nderte Dateien je Changeset z&auml;hlen (langsamer)</label>
+      <label class="check"><input id="allTypes" type="checkbox"> Alle Vorgangsarten z&auml;hlen (Aufw&auml;nde werden dann doppelt gez&auml;hlt)</label>
     </div>
     <div class="actions">
       <button id="runCompare" class="btn btn-primary">Vergleich starten</button>
