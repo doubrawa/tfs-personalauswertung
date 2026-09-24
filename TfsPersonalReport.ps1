@@ -43,6 +43,21 @@
     Holt pro Changeset die Anzahl geaenderter Dateien (zusaetzliche API-Aufrufe,
     langsamer, dafuer detaillierter).
 
+.PARAMETER WithHandovers
+    Beruecksichtigt uebernommene Aufgaben. Hintergrund: [System.AssignedTo] nennt
+    immer nur den HEUTIGEN Bearbeiter, CompletedWork ist aber die Gesamtbuchung
+    aller Beteiligten. Wer eine angefangene Aufgabe uebernimmt, erbt damit den
+    Aufwand seines Vorgaengers und sieht in der Schaetzgenauigkeit schlechter aus,
+    als er gearbeitet hat; wer abgibt, verliert seine Stunden ganz aus der Statistik.
+
+    Mit diesem Schalter wird je geschaetzter Aufgabe die Revisionshistorie geholt
+    und jede Stundenbuchung der Person zugeordnet, der die Aufgabe im Moment der
+    Buchung zugewiesen war. Der Report weist die Schaetzgenauigkeit dann zusaetzlich
+    nur ueber die allein bearbeiteten Aufgaben aus.
+
+    Kostet einen API-Aufruf je geschaetzter Aufgabe (Richtwert: 500 Aufgaben
+    rund 8 Minuten), deshalb optional.
+
 .PARAMETER SkipCertCheck
     Ignoriert Zertifikatsfehler (selbstsigniertes HTTPS im Firmennetz).
 
@@ -81,6 +96,9 @@ param(
     [string]$ApiVersion = '5.0',
     [string]$OutFile,
     [switch]$IncludeChangesetFiles,
+    [switch]$WithHandovers,
+    [string]$BookedType = 'Aufgabe',
+    [switch]$AllTypes,
     [switch]$SkipCertCheck,
     [switch]$Demo,
     [switch]$Open
@@ -89,6 +107,36 @@ param(
 $ErrorActionPreference = 'Stop'
 $deDE = [System.Globalization.CultureInfo]::GetCultureInfo('de-DE')
 $inv  = [System.Globalization.CultureInfo]::InvariantCulture  # fuer SVG-Koordinaten (Dezimalpunkt!)
+
+# Aufwandsfelder werden im TFS auf den Elternvorgang hochgerechnet: eine User Story oder ein
+# Fehlerbericht traegt die Summe seiner Unteraufgaben. Gebucht wird aber nur auf der untersten
+# Ebene. Wer beide Ebenen in dieselbe Summe wirft, zaehlt jede Stunde zweimal - deshalb zaehlen
+# alle Aufwandskennzahlen nur Vorgaenge vom gebuchten Typ. -AllTypes hebt die Einschraenkung auf,
+# -BookedType benennt den Typ um, falls eine Collection ihn anders nennt (z.B. 'Task').
+$script:BookedTypeName = $BookedType
+$script:CountAllTypes  = [bool]$AllTypes
+
+function Select-BookedItems {
+    param($Items)
+    $all = @($Items)
+    if ($script:CountAllTypes) { return $all }
+    $sel = @($all | Where-Object { $_.Type -eq $script:BookedTypeName })
+    # Heisst der Typ in dieser Collection anders (englisch 'Task', eigene Prozessvorlage), waeren
+    # sonst stillschweigend alle Aufwandskennzahlen null. Einmal warnen und die Typen nennen.
+    if ($sel.Count -eq 0 -and $all.Count -gt 0 -and -not $script:TypeWarned) {
+        $script:TypeWarned = $true
+        $vorhanden = ($all | Select-Object -ExpandProperty Type -Unique | Sort-Object) -join ', '
+        Write-Warning "Kein Vorgang vom Typ '$($script:BookedTypeName)' gefunden. Vorhandene Typen: $vorhanden. Mit -BookedType den richtigen Typ waehlen oder mit -AllTypes den Filter abschalten."
+    }
+    return $sel
+}
+
+function Get-TypeScopeNote {
+    if ($script:CountAllTypes) {
+        return 'Alle Vorgangsarten gezaehlt (-AllTypes). Achtung: Aufwaende von Elternvorgaengen und ihren Unteraufgaben werden dabei doppelt gezaehlt.'
+    }
+    return "Aufwandskennzahlen zaehlen nur Vorgaenge vom Typ '$($script:BookedTypeName)'. Elternvorgaenge tragen nur die hochgerechnete Summe ihrer Unteraufgaben und wuerden doppelt zaehlen."
+}
 
 # ---------------------------------------------------------------------------
 # Hilfsfunktionen
@@ -236,6 +284,131 @@ function Get-WorkItemData {
 }
 
 # ---------------------------------------------------------------------------
+# Daten laden: Revisionshistorie (wer hat wann Stunden gebucht?)
+# ---------------------------------------------------------------------------
+
+function Get-AccountName {
+    <#  "Jane Doe <DOMAENE\jdoe>" -> "jdoe"; leere Werte bleiben leer.  #>
+    param([string]$Identity)
+    if ([string]::IsNullOrWhiteSpace($Identity)) { return '' }
+    if ($Identity -match '\\([^\\>]+)>?\s*$') { return $Matches[1].ToLower() }
+    return $Identity.Trim().ToLower()
+}
+
+function Get-ItemOwnership {
+    <#
+      Ermittelt je Work Item, wer die gebuchten Stunden geleistet hat.
+
+      Die Revisionshistorie liefert pro Aenderung nur die GEAENDERTEN Felder.
+      System.AssignedTo taucht also nur beim Wechsel auf - der Startwert steckt
+      im oldValue der ersten Aenderung. Buchungen erkennt man an der Differenz
+      von CompletedWork; zugerechnet werden sie der Person, der das Item zum
+      Buchungszeitpunkt zugewiesen war.
+
+      Rueckgabe: Hashtable Id -> @{ Owner; Hours (Hashtable Konto->Stunden);
+                                    Foreign; Own; Contributors }
+    #>
+    param([string]$Base, [string]$ApiVer, [int[]]$Ids)
+
+    $map = @{}
+    $n = 0
+    foreach ($id in $Ids) {
+        $n++
+        if ($n % 25 -eq 0) { Write-Host ("     Historie {0}/{1} ..." -f $n, $Ids.Count) -ForegroundColor DarkGray }
+        try {
+            $res = Invoke-Tfs -Url "$Base/_apis/wit/workitems/$id/updates?api-version=$ApiVer"
+        } catch {
+            Write-Verbose "Historie fuer Work Item $id nicht ladbar: $($_.Exception.Message)"
+            continue
+        }
+
+        $current = ''
+        $seeded  = $false
+        $hours   = @{}
+        foreach ($u in ($res.value | Sort-Object rev)) {
+            if (-not $u.fields) { continue }
+            $names = $u.fields.PSObject.Properties.Name
+
+            if ($names -contains 'System.AssignedTo') {
+                $a = $u.fields.'System.AssignedTo'
+                if (-not $seeded) { $current = Get-AccountName ([string]$a.oldValue); $seeded = $true }
+                $current = Get-AccountName ([string]$a.newValue)
+            }
+
+            if ($names -contains 'Microsoft.VSTS.Scheduling.CompletedWork') {
+                $c = $u.fields.'Microsoft.VSTS.Scheduling.CompletedWork'
+                $old = if ($null -ne $c.oldValue) { [double]$c.oldValue } else { 0.0 }
+                $new = if ($null -ne $c.newValue) { [double]$c.newValue } else { 0.0 }
+                $delta = $new - $old
+                if ($delta -gt 0.001 -and $current) {
+                    if (-not $hours.ContainsKey($current)) { $hours[$current] = 0.0 }
+                    $hours[$current] += $delta
+                }
+            }
+        }
+
+        # Inhaber ist, wem das Item am Ende der Historie zugewiesen ist - genau die
+        # Person, ueber die auch die WIQL-Abfrage gelaufen ist.
+        $owner = $current
+        $own = 0.0; $foreign = 0.0
+        foreach ($k in $hours.Keys) {
+            if ($owner -and $k -eq $owner) { $own += $hours[$k] } else { $foreign += $hours[$k] }
+        }
+        # Ohne erkennbaren Inhaber laesst sich nichts zurechnen - dann gilt nichts als fremd.
+        if (-not $owner) { $own = 0.0; $foreign = 0.0 }
+
+        $map[[int]$id] = @{
+            Owner        = $owner
+            Hours        = $hours
+            Own          = $own
+            Foreign      = $foreign
+            Contributors = @($hours.Keys | Where-Object { $_ -ne $owner })
+        }
+    }
+    return $map
+}
+
+function Add-HandoverInfo {
+    <#
+      Haengt jedem Work Item an, wie viele der gebuchten Stunden von anderen
+      stammen. Ein blosser Zuweisungswechsel zaehlt bewusst NICHT als Mitarbeit:
+      In vielen Teams laeuft die Ticketverteilung ueber zwischengeschaltete Konten,
+      die selbst nie Stunden buchen.
+    #>
+    param($Items, [hashtable]$Ownership)
+    foreach ($it in @($Items)) {
+        $info = if ($Ownership -and $Ownership.ContainsKey([int]$it.Id)) { $Ownership[[int]$it.Id] } else { $null }
+        $foreign = 0.0
+        $contrib = @()
+        if ($info) { $foreign = [double]$info.Foreign; $contrib = @($info.Contributors) }
+        $it | Add-Member -NotePropertyName ForeignHours -NotePropertyValue $foreign -Force
+        $it | Add-Member -NotePropertyName SoloWork -NotePropertyValue ($foreign -le 0.001) -Force
+        $it | Add-Member -NotePropertyName Contributors -NotePropertyValue $contrib -Force
+    }
+}
+
+function Get-SoloStats {
+    <#  Schaetzkennzahlen nur ueber die allein bearbeiteten Aufgaben.  #>
+    param($EstItems)
+    $est = @($EstItems)
+    $known = @($est | Where-Object { $null -ne $_.PSObject.Properties['SoloWork'] })
+    if ($known.Count -eq 0) { return $null }
+    $solo = @($known | Where-Object { $_.SoloWork })
+    $planned = [double](($solo | Measure-Object Original -Sum).Sum)
+    $actual  = [double](($solo | Measure-Object Completed -Sum).Sum)
+    return [pscustomobject]@{
+        Count        = $solo.Count
+        TotalCount   = $known.Count
+        SharedCount  = $known.Count - $solo.Count
+        Planned      = $planned
+        Actual       = $actual
+        Accuracy     = if ($planned -gt 0) { 100 * $actual / $planned } else { 0 }
+        Saldo        = $actual - $planned
+        ForeignHours = [double](($known | Measure-Object ForeignHours -Sum).Sum)
+    }
+}
+
+# ---------------------------------------------------------------------------
 # Daten laden: TFVC-Changesets
 # ---------------------------------------------------------------------------
 
@@ -276,8 +449,8 @@ function Get-ChangesetData {
 function New-DemoWorkItems {
     param([int]$Months, [int]$Seed = 20260614)
     $rnd = [System.Random]::new($Seed)
-    $types = @('Task','Bug','Feature','User Story')
-    $typeWeights = @('Task','Task','Task','Bug','Bug','Feature','User Story')
+    # Typnamen wie in der echten Collection, damit der Demo-Modus denselben Typfilter durchlaeuft.
+    $typeWeights = @('Aufgabe','Aufgabe','Aufgabe','Aufgabe','Fehler','User Story','User Story')
     $items = @()
     $id = 41200
     for ($m = $Months - 1; $m -ge 0; $m--) {
@@ -340,6 +513,13 @@ function New-DemoChangesets {
 # SVG-Diagramme (Inline, ohne externe Abhaengigkeiten)
 # ---------------------------------------------------------------------------
 
+# Farbreihe fuer beliebig viele Entwickler; danach wiederholt sie sich.
+$script:DevColors = @('#2563eb','#16a34a','#f59e0b','#db2777','#7c3aed','#0891b2','#b45309','#65a30d')
+function Get-DevColor {
+    param([int]$Index)
+    return $script:DevColors[$Index % $script:DevColors.Count]
+}
+
 function Get-NiceMax {
     param([double]$Max)
     if ($Max -le 0) { return 1 }
@@ -350,20 +530,27 @@ function Get-NiceMax {
     return $n * $base
 }
 
-function New-GroupedBarChart {
-    param([string[]]$Labels, [double[]]$A, [double[]]$B, [string]$NameA, [string]$NameB,
-          [string]$ColorA = '#2563eb', [string]$ColorB = '#f59e0b')
+# Gruppiertes Balkendiagramm fuer beliebig viele Reihen. Je Kategorie (Monat) stehen die
+# Reihen nebeneinander; die Balkenbreite schrumpft mit der Reihenzahl, die Zeichenflaeche
+# waechst mit, damit auch sechs Entwickler noch lesbar bleiben.
+function New-MultiBarChart {
+    param([string[]]$Labels, [hashtable[]]$Series, [string]$Unit = 'h')
     if (-not $Labels -or $Labels.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
-    $w = 860; $h = 320; $padL = 44; $padR = 14; $padT = 14; $padB = 52
-    $plotW = $w - $padL - $padR; $plotH = $h - $padT - $padB
-    $all = @($A + $B)
-    $max = Get-NiceMax (($all | Measure-Object -Maximum).Maximum)
+    $reihen = @($Series | Where-Object { $_ })
+    if ($reihen.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
     $n = $Labels.Count
+    $k = $reihen.Count
+    $w = [math]::Max(860, [int](($k * 15 + 26) * $n + 58))
+    $h = 320; $padL = 44; $padR = 14; $padT = 14; $padB = 52
+    $plotW = $w - $padL - $padR; $plotH = $h - $padT - $padB
+    $alle = @($reihen | ForEach-Object { $_.Values })
+    $max = Get-NiceMax (($alle | Measure-Object -Maximum).Maximum)
     $groupW = $plotW / $n
-    $barW = [math]::Min(26, ($groupW - 8) / 2)
+    $lueckeInnen = 2
+    $barW = [math]::Max(3, [math]::Min(26, ($groupW - 10) / $k - $lueckeInnen))
+    $blockW = $k * ($barW + $lueckeInnen) - $lueckeInnen
     $sb = [System.Text.StringBuilder]::new()
     [void]$sb.Append("<svg viewBox='0 0 $w $h' class='chart' preserveAspectRatio='xMidYMid meet'>")
-    # Gitterlinien + Y-Achse
     for ($g = 0; $g -le 4; $g++) {
         $yv = $max * $g / 4
         $y = $padT + $plotH - ($plotH * $g / 4)
@@ -371,19 +558,34 @@ function New-GroupedBarChart {
         [void]$sb.Append("<text x='$($padL-6)' y='$($y+4)' class=' axlbl' text-anchor='end'>$([int]$yv)</text>")
     }
     for ($i = 0; $i -lt $n; $i++) {
-        $gx = $padL + $i * $groupW
-        $cx = $gx + $groupW / 2
-        $hA = if ($max -gt 0) { $plotH * $A[$i] / $max } else { 0 }
-        $hB = if ($max -gt 0) { $plotH * $B[$i] / $max } else { 0 }
-        $xA = $cx - $barW - 2; $xB = $cx + 2
-        $yA = $padT + $plotH - $hA; $yB = $padT + $plotH - $hB
-        [void]$sb.Append("<rect x='$($xA.ToString('0.#',$inv))' y='$($yA.ToString('0.#',$inv))' width='$($barW.ToString('0.#',$inv))' height='$($hA.ToString('0.#',$inv))' rx='2' fill='$ColorA'><title>$($Labels[$i]) $NameA`: $(fmt $A[$i]) h</title></rect>")
-        [void]$sb.Append("<rect x='$($xB.ToString('0.#',$inv))' y='$($yB.ToString('0.#',$inv))' width='$($barW.ToString('0.#',$inv))' height='$($hB.ToString('0.#',$inv))' rx='2' fill='$ColorB'><title>$($Labels[$i]) $NameB`: $(fmt $B[$i]) h</title></rect>")
-        [void]$sb.Append("<text x='$($cx.ToString('0.#',$inv))' y='$($h-34)' class='axlbl' text-anchor='middle' transform='rotate(0)'>$($Labels[$i])</text>")
+        $cx = $padL + $i * $groupW + $groupW / 2
+        $x0 = $cx - $blockW / 2
+        for ($j = 0; $j -lt $k; $j++) {
+            $v = [double]($reihen[$j].Values[$i])
+            $bh = if ($max -gt 0) { $plotH * $v / $max } else { 0 }
+            $bx = $x0 + $j * ($barW + $lueckeInnen)
+            $by = $padT + $plotH - $bh
+            $col = if ($reihen[$j].Color) { $reihen[$j].Color } else { Get-DevColor $j }
+            [void]$sb.Append("<rect x='$($bx.ToString('0.#',$inv))' y='$($by.ToString('0.#',$inv))' width='$($barW.ToString('0.#',$inv))' height='$($bh.ToString('0.#',$inv))' rx='2' fill='$col'><title>$($Labels[$i]) $($reihen[$j].Name)`: $(fmt $v) $Unit</title></rect>")
+        }
+        [void]$sb.Append("<text x='$($cx.ToString('0.#',$inv))' y='$($h-34)' class='axlbl' text-anchor='middle'>$($Labels[$i])</text>")
     }
     [void]$sb.Append("</svg>")
-    $legend = "<div class='legend'><span><i style='background:$ColorA'></i>$NameA</span><span><i style='background:$ColorB'></i>$NameB</span></div>"
+    $legend = '<div class="legend">' + (($reihen | ForEach-Object {
+        $c = if ($_.Color) { $_.Color } else { '#2563eb' }
+        "<span><i style='background:$c'></i>$($_.Name)</span>"
+    }) -join '') + '</div>'
     return $sb.ToString() + $legend
+}
+
+# Zwei-Reihen-Variante, die es im Skript schon vorher gab (Geplant gegen Tatsaechlich).
+function New-GroupedBarChart {
+    param([string[]]$Labels, [double[]]$A, [double[]]$B, [string]$NameA, [string]$NameB,
+          [string]$ColorA = '#2563eb', [string]$ColorB = '#f59e0b')
+    return New-MultiBarChart -Labels $Labels -Series @(
+        @{ Name = $NameA; Values = $A; Color = $ColorA },
+        @{ Name = $NameB; Values = $B; Color = $ColorB }
+    )
 }
 
 function New-BarChart {
@@ -549,14 +751,19 @@ function Get-DevMetrics {
         $eff = if ($it.Closed) { $it.Closed } else { $it.Changed }
         $it | Add-Member -NotePropertyName DoneDate -NotePropertyValue $eff -Force
     }
-    $done = @($wi | Where-Object { $DoneStates -contains $_.State })
-    $open = @($wi | Where-Object { $DoneStates -notcontains $_.State })
-    $est  = @($wi | Where-Object { $_.Original -gt 0 })
+    # Nur die gebuchte Ebene fuer alle Aufwandskennzahlen; $wi bleibt vollstaendig, weil die
+    # fachliche Breite (ProjectCount) ueber alle Vorgangsarten zaehlen muss - dort entsteht
+    # keine Doppelzaehlung, und eine User Story im Projekt X belegt die Einarbeitung genauso.
+    $wiB  = Select-BookedItems -Items $wi
+    $done = @($wiB | Where-Object { $DoneStates -contains $_.State })
+    $open = @($wiB | Where-Object { $DoneStates -notcontains $_.State })
+    $est  = @($wiB | Where-Object { $_.Original -gt 0 })
     $planned = [double](($est | Measure-Object Original -Sum).Sum)
     $actual  = [double](($est | Measure-Object Completed -Sum).Sum)
     $acc = if ($planned -gt 0) { 100 * $actual / $planned } else { 0 }
     $onBudget = @($est | Where-Object { $_.Completed -le $_.Original * 1.10 -and $_.Completed -gt 0 }).Count
     $budgetPct = if ($est.Count -gt 0) { 100 * $onBudget / $est.Count } else { 0 }
+    $solo = Get-SoloStats -EstItems $est
     $dev = $est | Where-Object { $_.Completed -gt 0 } |
         Select-Object *, @{n='Diff';e={ $_.Completed - $_.Original }} |
         Sort-Object { [math]::Abs($_.Diff) } -Descending | Select-Object -First 8
@@ -588,9 +795,11 @@ function Get-DevMetrics {
     $csPerMonth = if ($activeMonths -gt 0) { $csTotal / $activeMonths } else { 0 }
 
     return [pscustomobject]@{
-        Name = $Name; WorkItems = $wi; Changesets = @($Changesets)
+        Name = $Name; WorkItems = $wi; BookedItems = $wiB; Changesets = @($Changesets)
         DoneCount = $done.Count; OpenCount = $open.Count
+        TotalCount = $wi.Count; BookedCount = $wiB.Count
         Planned = $planned; Actual = $actual; Accuracy = $acc; BudgetPct = $budgetPct; EstCount = $est.Count
+        Solo = $solo
         OnTime = $onTime; Late = $late; TermintreuePct = $ttPct
         ProjectCount = $projCount
         CsTotal = $csTotal; FilesTotal = $filesTotal; AvgFiles = $avgFiles; CsPerMonth = $csPerMonth
@@ -646,7 +855,8 @@ function Build-DevDetail {
 
   <section class="card">
     <h2>Alle Aufgaben im Detail &ndash; $(Esc $m.Name)</h2>
-    <p class="desc">$($m.WorkItems.Count) Aufgaben im Zeitraum, neueste zuerst.</p>
+    <p class="desc">$($m.TotalCount) Vorg&#228;nge im Zeitraum &#252;ber alle Vorgangsarten, neueste zuerst.
+    In die Aufwandskennzahlen gehen davon <b>$($m.BookedCount)</b> ein &#8211; $(Esc (Get-TypeScopeNote))</p>
     <div class="scroll">
       <table>
         <thead><tr><th>ID</th><th>Projekt</th><th>Typ</th><th>Titel</th><th>Status</th><th class="num">Plan (h)</th><th class="num">Ist (h)</th><th>Abgeschlossen</th></tr></thead>
@@ -658,65 +868,97 @@ function Build-DevDetail {
 }
 
 function Build-CompareBody {
-    param($a, $b, $MonthList, $FteHours = 40)
-    $fA = if ($a.Hours -gt 0) { $FteHours / $a.Hours } else { 1 }
-    $fB = if ($b.Hours -gt 0) { $FteHours / $b.Hours } else { 1 }
+    param($Devs, $MonthList, $FteHours = 40)
+    $cmp = @($Devs)
+    # Normierungsfaktor je Entwickler: Output-Kennzahlen werden auf Vollzeit hochgerechnet,
+    # damit Teilzeit nicht automatisch schlechter dasteht.
+    $faktor = @($cmp | ForEach-Object { if ($_.Hours -gt 0) { $FteHours / $_.Hours } else { 1 } })
 
-    # norm=$true -> Output-Kennzahl, auf Vollzeit hochgerechnet (faire Basis)
+    # sel = wie der Wert aus einem Entwickler-Objekt kommt; norm = auf Vollzeit hochrechnen;
+    # better = welcher Wert gruen markiert wird (high | low | acc | none).
     $rowsDef = @(
-        @{ label = 'Aufgaben erledigt';   a = $a.DoneCount;      b = $b.DoneCount;      t = 'int'; norm = $true;  better = 'high' },
-        @{ label = 'Offene Aufgaben';      a = $a.OpenCount;      b = $b.OpenCount;      t = 'int'; norm = $false; better = 'none' },
-        @{ label = 'Geplant';              a = $a.Planned;        b = $b.Planned;        t = 'h';   norm = $false; better = 'none' },
-        @{ label = 'Tats&#228;chlich';     a = $a.Actual;         b = $b.Actual;         t = 'h';   norm = $false; better = 'none' },
-        @{ label = 'Sch&#228;tzgenauigkeit'; a = $a.Accuracy;     b = $b.Accuracy;       t = 'pct'; norm = $false; better = 'acc' },
-        @{ label = 'Termintreue';          a = $a.TermintreuePct; b = $b.TermintreuePct; t = 'pct'; norm = $false; better = 'high' },
-        @{ label = 'Projekte/Kunden';      a = $a.ProjectCount;   b = $b.ProjectCount;   t = 'int'; norm = $false; better = 'none' },
-        @{ label = 'Changesets';           a = $a.CsTotal;        b = $b.CsTotal;        t = 'int'; norm = $true;  better = 'high' },
-        @{ label = 'Ge&#228;nderte Dateien'; a = $a.FilesTotal;   b = $b.FilesTotal;     t = 'int'; norm = $true;  better = 'high' }
+        @{ label = 'Aufgaben erledigt';      sel = { param($m) $m.DoneCount };      t = 'int'; norm = $true;  better = 'high' },
+        @{ label = 'Offene Aufgaben';         sel = { param($m) $m.OpenCount };      t = 'int'; norm = $false; better = 'none' },
+        @{ label = 'Geplant';                 sel = { param($m) $m.Planned };        t = 'h';   norm = $false; better = 'none' },
+        @{ label = 'Tats&#228;chlich';        sel = { param($m) $m.Actual };         t = 'h';   norm = $false; better = 'none' },
+        @{ label = 'Sch&#228;tzgenauigkeit';  sel = { param($m) $m.Accuracy };       t = 'pct'; norm = $false; better = 'acc' },
+        @{ label = 'Termintreue';             sel = { param($m) $m.TermintreuePct }; t = 'pct'; norm = $false; better = 'high' },
+        @{ label = 'Projekte/Kunden';         sel = { param($m) $m.ProjectCount };   t = 'int'; norm = $false; better = 'none' },
+        @{ label = 'Changesets';              sel = { param($m) $m.CsTotal };        t = 'int'; norm = $true;  better = 'high' },
+        @{ label = 'Ge&#228;nderte Dateien';  sel = { param($m) $m.FilesTotal };     t = 'int'; norm = $true;  better = 'high' }
     )
+
+    # Nur mit -WithHandovers vorhanden: dieselbe Kennzahl ohne uebernommene Aufgaben.
+    $alleSolo = @($cmp | Where-Object { $_.Solo }).Count -eq $cmp.Count
+    if ($alleSolo) {
+        $rowsDef = @($rowsDef[0..4]) + @(
+            @{ label = '&nbsp;&nbsp;davon allein bearbeitet'; sel = { param($m) $m.Solo.Accuracy };     t = 'pct'; norm = $false; better = 'acc' },
+            @{ label = 'Fremde Stunden in den Ist-Werten';    sel = { param($m) $m.Solo.ForeignHours }; t = 'h';   norm = $false; better = 'none' }
+        ) + @($rowsDef[5..($rowsDef.Count - 1)])
+    }
+
     $tableRows = ($rowsDef | ForEach-Object {
         $row = $_
-        $valA = if ($row.norm) { $row.a * $fA } else { $row.a }
-        $valB = if ($row.norm) { $row.b * $fB } else { $row.b }
-        $va = Format-Metric $valA $row.t
-        $vb = Format-Metric $valB $row.t
-        $subA = if ($row.norm) { "<div class='sub'>absolut $([int]$row.a)</div>" } else { '' }
-        $subB = if ($row.norm) { "<div class='sub'>absolut $([int]$row.b)</div>" } else { '' }
-        $lblExtra = if ($row.norm) { " <span class='sub' style='display:inline'>(je Vollzeit)</span>" } else { '' }
-        $ca = ''; $cb = ''
-        if ($row.better -eq 'high') {
-            if ($valA -gt $valB) { $ca = 'win' } elseif ($valB -gt $valA) { $cb = 'win' }
-        } elseif ($row.better -eq 'acc') {
-            if ([math]::Abs($valA - 100) -lt [math]::Abs($valB - 100)) { $ca = 'win' }
-            elseif ([math]::Abs($valB - 100) -lt [math]::Abs($valA - 100)) { $cb = 'win' }
+        $roh  = @(for ($i = 0; $i -lt $cmp.Count; $i++) { [double](& $row.sel $cmp[$i]) })
+        $wert = @(for ($i = 0; $i -lt $cmp.Count; $i++) { if ($row.norm) { $roh[$i] * $faktor[$i] } else { $roh[$i] } })
+        # Bestwert bestimmen; bei Gleichstand wird keiner hervorgehoben.
+        $best = $null
+        if ($row.better -eq 'high')     { $best = ($wert | Measure-Object -Maximum).Maximum }
+        elseif ($row.better -eq 'low')  { $best = ($wert | Measure-Object -Minimum).Minimum }
+        elseif ($row.better -eq 'acc')  {
+            $abst = @($wert | ForEach-Object { [math]::Abs($_ - 100) })
+            $minAbst = ($abst | Measure-Object -Minimum).Minimum
+            $best = $wert[[array]::IndexOf($abst, $minAbst)]
         }
-        "<tr><td>$($row.label)$lblExtra</td><td class='num $ca'>$va$subA</td><td class='num $cb'>$vb$subB</td></tr>"
+        $eindeutig = $true
+        if ($null -ne $best) { $eindeutig = (@($wert | Where-Object { $_ -eq $best }).Count -eq 1) }
+        $lblExtra = if ($row.norm) { " <span class='sub' style='display:inline'>(je Vollzeit)</span>" } else { '' }
+        $zellen = @(for ($i = 0; $i -lt $cmp.Count; $i++) {
+            $cls = if ($eindeutig -and $null -ne $best -and $wert[$i] -eq $best) { 'win' } else { '' }
+            $sub = if ($row.norm) { "<div class='sub'>absolut $([int]$roh[$i])</div>" } else { '' }
+            "<td class='num $cls'>$(Format-Metric $wert[$i] $row.t)$sub</td>"
+        }) -join ''
+        "<tr><td>$($row.label)$lblExtra</td>$zellen</tr>"
     }) -join "`n"
 
     # Volumen-Diagramme auf Vollzeit normiert, Stunden-Diagramm absolut (tatsaechlich geleistet)
-    $nTasksA = @($a.CountByMonth | ForEach-Object { $_ * $fA })
-    $nTasksB = @($b.CountByMonth | ForEach-Object { $_ * $fB })
-    $nCsA    = @($a.CsByMonth    | ForEach-Object { $_ * $fA })
-    $nCsB    = @($b.CsByMonth    | ForEach-Object { $_ * $fB })
-    $chartTasks = New-GroupedBarChart -Labels $MonthList.Label -A $nTasksA -B $nTasksB -NameA (Esc $a.Name) -NameB (Esc $b.Name) -ColorA '#2563eb' -ColorB '#16a34a'
-    $chartCs    = New-GroupedBarChart -Labels $MonthList.Label -A $nCsA    -B $nCsB    -NameA (Esc $a.Name) -NameB (Esc $b.Name) -ColorA '#2563eb' -ColorB '#16a34a'
-    $chartHours = New-GroupedBarChart -Labels $MonthList.Label -A $a.ActualByMonth -B $b.ActualByMonth -NameA (Esc $a.Name) -NameB (Esc $b.Name) -ColorA '#2563eb' -ColorB '#16a34a'
+    $reihe = {
+        param($Feld, $Normieren)
+        @(for ($i = 0; $i -lt $cmp.Count; $i++) {
+            $f = if ($Normieren) { $faktor[$i] } else { 1 }
+            @{ Name = (Esc $cmp[$i].Name); Color = (Get-DevColor $i)
+               Values = @($cmp[$i].$Feld | ForEach-Object { $_ * $f }) }
+        })
+    }
+    $chartTasks = New-MultiBarChart -Labels $MonthList.Label -Series (& $reihe 'CountByMonth'  $true)  -Unit ''
+    $chartCs    = New-MultiBarChart -Labels $MonthList.Label -Series (& $reihe 'CsByMonth'     $true)  -Unit ''
+    $chartHours = New-MultiBarChart -Labels $MonthList.Label -Series (& $reihe 'ActualByMonth' $false) -Unit 'h'
+
+    $kopfZellen = @(for ($i = 0; $i -lt $cmp.Count; $i++) {
+        "<th class='num'>$(Esc $cmp[$i].Name)<div class='sub'>$($cmp[$i].Hours) h/Woche</div></th>"
+    }) -join ''
+    $werTxt = (($cmp | ForEach-Object { "<b>$(Esc $_.Name)</b> $($_.Hours) h/Woche" }) -join ', ')
+    $detailBloecke = (($cmp | ForEach-Object {
+        "  <h2 style=`"margin:34px 0 10px;font-size:21px;border-bottom:2px solid var(--line);padding-bottom:8px`">Detailauswertung &middot; $(Esc $_.Name)</h2>`n" + (Build-DevDetail $_ $MonthList)
+    }) -join "`n")
 
     $fteTxt = (fmt $FteHours 0)
     return @"
   <section class="card">
     <h2>Kennzahlen im Vergleich &ndash; fair nach Arbeitszeit</h2>
     <p class="desc">
-      <b>$(Esc $a.Name)</b> arbeitet <b>$($a.Hours) h/Woche</b> (Faktor &times;$(fmt $fA 2)),
-      <b>$(Esc $b.Name)</b> <b>$($b.Hours) h/Woche</b> (Faktor &times;$(fmt $fB 2)).
+      Verglichen werden $($cmp.Count) Entwickler: $werTxt.
       Output-Kennzahlen (Aufgaben, Changesets, Dateien) sind auf <b>$fteTxt-Std-Vollzeit hochgerechnet</b>, damit der Vergleich fair ist &ndash; der tats&#228;chliche Wert steht klein als &bdquo;absolut&ldquo; darunter.
       Quoten (Genauigkeit, Termintreue) und Stundenwerte sind arbeitszeitunabh&#228;ngig und bleiben unver&#228;ndert.
-      Gr&#252;n = der jeweils g&#252;nstigere Wert.
+      Gr&#252;n = der jeweils g&#252;nstigste Wert; bei Gleichstand wird nichts hervorgehoben.
+      <br>$(Esc (Get-TypeScopeNote))
     </p>
+    <div class="scroll">
     <table class="cmp">
-      <thead><tr><th>Kennzahl</th><th class="num">$(Esc $a.Name)<div class='sub'>$($a.Hours) h/Woche</div></th><th class="num">$(Esc $b.Name)<div class='sub'>$($b.Hours) h/Woche</div></th></tr></thead>
+      <thead><tr><th>Kennzahl</th>$kopfZellen</tr></thead>
       <tbody>$tableRows</tbody>
     </table>
+    </div>
   </section>
 
   <section class="card">
@@ -734,11 +976,7 @@ function Build-CompareBody {
     $chartHours
   </section>
 
-  <h2 style="margin:34px 0 10px;font-size:21px;border-bottom:2px solid var(--line);padding-bottom:8px">Detailauswertung &middot; $(Esc $a.Name)</h2>
-$(Build-DevDetail $a $MonthList)
-
-  <h2 style="margin:34px 0 10px;font-size:21px;border-bottom:2px solid var(--line);padding-bottom:8px">Detailauswertung &middot; $(Esc $b.Name)</h2>
-$(Build-DevDetail $b $MonthList)
+$detailBloecke
 "@
 }
 
@@ -772,16 +1010,23 @@ $doneStates = @('Closed','Done','Resolved','Completed','Geschlossen','Erledigt',
 $genDate    = (Get-Date).ToString('dd.MM.yyyy HH:mm', $deDE)
 $periodTxt  = "$($periodFrom.ToString('dd.MM.yyyy', $deDE)) &ndash; $($periodTo.ToString('dd.MM.yyyy', $deDE))"
 
-# --- Vergleichsmodus: zwei Entwickler ---
+# --- Vergleichsmodus: beliebig viele Entwickler ---
 $wantCompare = ($Developers -and $Developers.Count -ge 2) -or ($Demo -and $Compare)
 if ($wantCompare) {
     Write-Host "[Vergleichsmodus]" -ForegroundColor Yellow
     $cmp = @()
     if ($Demo) {
-        $mA = Get-DevMetrics -Name 'Entwickler A (Teilzeit)' -WorkItems (New-DemoWorkItems -Months $Months -Seed 111) -Changesets (New-DemoChangesets -Months $Months -Seed 222) -MonthList $monthList -DoneStates $doneStates
-        $mB = Get-DevMetrics -Name 'Entwickler B (Vollzeit)' -WorkItems (New-DemoWorkItems -Months $Months -Seed 333) -Changesets (New-DemoChangesets -Months $Months -Seed 444) -MonthList $monthList -DoneStates $doneStates
-        $mA | Add-Member Hours 25 -Force; $mB | Add-Member Hours 40 -Force
-        $cmp += $mA; $cmp += $mB
+        # Drei statt zwei, damit der Demo-Lauf den Mehrpersonen-Pfad wirklich durchlaeuft.
+        $demoLeute = @(
+            @{ Name = 'Entwickler A (Teilzeit)'; Hours = 25; S1 = 111; S2 = 222 },
+            @{ Name = 'Entwickler B (Vollzeit)'; Hours = 40; S1 = 333; S2 = 444 },
+            @{ Name = 'Entwickler C (30 h)';     Hours = 30; S1 = 555; S2 = 666 }
+        )
+        foreach ($d in $demoLeute) {
+            $m = Get-DevMetrics -Name $d.Name -WorkItems (New-DemoWorkItems -Months $Months -Seed $d.S1) -Changesets (New-DemoChangesets -Months $Months -Seed $d.S2) -MonthList $monthList -DoneStates $doneStates
+            $m | Add-Member Hours $d.Hours -Force
+            $cmp += $m
+        }
         $projLabel = 'Demo-Vergleich'
     } else {
         if (-not $CollectionUrl) { throw "Bitte -CollectionUrl angeben (oder -Demo -Compare zum Ausprobieren)." }
@@ -795,6 +1040,11 @@ if ($wantCompare) {
             $hrs = if ($d.Hours) { [double]$d.Hours } else { $FteHours }
             Write-Host "  Entwickler: $nm  (AssignedTo=$as, TFVC=$tf, $hrs h/Woche)" -ForegroundColor DarkGray
             $wi = Get-WorkItemData -Base $base -Proj $Project -Days $days -ApiVer $ApiVersion -AssignedTo $as
+            if ($WithHandovers) {
+                $estIds = @($wi | Where-Object { $_.Original -gt 0 } | Select-Object -ExpandProperty Id)
+                Write-Host "  -> Revisionshistorie fuer $($estIds.Count) geschaetzte Aufgaben..." -ForegroundColor DarkGray
+                Add-HandoverInfo -Items $wi -Ownership (Get-ItemOwnership -Base $base -ApiVer $ApiVersion -Ids $estIds)
+            }
             try { $cs = Get-ChangesetData -Base $base -Author $tf -From $periodFrom -To $periodTo -ApiVer $ApiVersion -WithFiles:$IncludeChangesetFiles }
             catch { Write-Warning "Changesets fuer $nm nicht ladbar ($($_.Exception.Message))."; $cs = @() }
             $m = Get-DevMetrics -Name $nm -WorkItems $wi -Changesets $cs -MonthList $monthList -DoneStates $doneStates
@@ -802,9 +1052,9 @@ if ($wantCompare) {
             $cmp += $m
         }
     }
-    $a = $cmp[0]; $b = $cmp[1]
     $css = Get-ReportCss
-    $bodyInner = Build-CompareBody $a $b $monthList $FteHours
+    $bodyInner = Build-CompareBody $cmp $monthList $FteHours
+    $namenTxt = (($cmp | ForEach-Object { "<b>$(Esc $_.Name)</b>" }) -join ' &middot; ')
     $demoNote = if ($Demo) { "<div class='note'><b>Demo-Modus:</b> Beispieldaten zur Veranschaulichung. F&#252;r echte Zahlen ohne -Demo, mit -Developers, ausf&#252;hren.</div>" } else { "" }
     $html = @"
 <!DOCTYPE html>
@@ -816,7 +1066,7 @@ if ($wantCompare) {
 <div class="wrap">
   <header class="hero">
     <h1>Entwicklervergleich</h1>
-    <div class="meta"><b>$(Esc $a.Name)</b> vs. <b>$(Esc $b.Name)</b> &nbsp;|&nbsp; Projekt: <b>$($projLabel)</b> &nbsp;|&nbsp; Zeitraum: <b>$periodTxt</b> ($Months Monate) &nbsp;|&nbsp; erstellt am $genDate</div>
+    <div class="meta">$namenTxt &nbsp;|&nbsp; Projekt: <b>$($projLabel)</b> &nbsp;|&nbsp; Zeitraum: <b>$periodTxt</b> ($Months Monate) &nbsp;|&nbsp; erstellt am $genDate</div>
   </header>
   $demoNote
   $bodyInner
@@ -834,11 +1084,14 @@ if ($wantCompare) {
     Write-Host "Fertig! Vergleich gespeichert:" -ForegroundColor Green
     Write-Host "  $OutFile" -ForegroundColor White
     Write-Host ""
-    Write-Host "Uebersicht (A vs B):" -ForegroundColor Cyan
-    Write-Host ("  Aufgaben erledigt : {0} vs {1}" -f $a.DoneCount, $b.DoneCount)
-    Write-Host ("  Genauigkeit       : {0} % vs {1} %" -f (fmt $a.Accuracy 0), (fmt $b.Accuracy 0))
-    Write-Host ("  Termintreue       : {0} % vs {1} %" -f (fmt $a.TermintreuePct 0), (fmt $b.TermintreuePct 0))
-    Write-Host ("  Changesets        : {0} vs {1}" -f $a.CsTotal, $b.CsTotal)
+    Write-Host "Uebersicht:" -ForegroundColor Cyan
+    $breite = [math]::Max(12, (($cmp | ForEach-Object { $_.Name.Length } | Measure-Object -Maximum).Maximum))
+    Write-Host ("  {0} {1} {2} {3} {4}" -f 'Entwickler'.PadRight($breite), 'h/Wo'.PadLeft(5), 'erledigt'.PadLeft(9), 'Genauigk.'.PadLeft(10), 'Changesets'.PadLeft(11)) -ForegroundColor DarkGray
+    foreach ($m in $cmp) {
+        $zeile = "  {0} {1} {2} {3} {4}" -f $m.Name.PadRight($breite), ([string]$m.Hours).PadLeft(5), ([string]$m.DoneCount).PadLeft(9), ((fmt $m.Accuracy 0) + ' %').PadLeft(10), ([string]$m.CsTotal).PadLeft(11)
+        if ($m.Solo) { $zeile += "   allein $((fmt $m.Solo.Accuracy 0)) % (fremd $((fmt $m.Solo.ForeignHours 0)) h)" }
+        Write-Host $zeile
+    }
     if ($Open) { Start-Process $OutFile }
     return
 }
@@ -860,7 +1113,13 @@ if ($Demo) {
     $projLabel = if ($Project) { $Project } else { 'Alle Projekte (Collection)' }
 
     Write-Host "Lade Daten von $base ..." -ForegroundColor Gray
-    $workItems = Get-WorkItemData -Base $base -Proj $Project -Days $days -ApiVer $ApiVersion
+    $workItems = Get-WorkItemData -Base $base -Proj $Project -Days $days -ApiVer $ApiVersion -AssignedTo $AssignedTo
+    if ($WithHandovers) {
+        # Nur die gebuchte Ebene abrufen - ein Request je Vorgang, Elternvorgaenge waeren verschwendet.
+        $estIds = @(Select-BookedItems -Items $workItems | Where-Object { $_.Original -gt 0 } | Select-Object -ExpandProperty Id)
+        Write-Host "  -> Revisionshistorie fuer $($estIds.Count) geschaetzte Aufgaben..." -ForegroundColor DarkGray
+        Add-HandoverInfo -Items $workItems -Ownership (Get-ItemOwnership -Base $base -ApiVer $ApiVersion -Ids $estIds)
+    }
     try {
         $changesets = Get-ChangesetData -Base $base -Author $TfvcAuthor -From $periodFrom -To $periodTo -ApiVer $ApiVersion -WithFiles:$IncludeChangesetFiles
     } catch {
@@ -874,16 +1133,20 @@ if ($Demo) {
 # ---------------------------------------------------------------------------
 
 $doneStates = @('Closed','Done','Resolved','Completed','Geschlossen','Erledigt','Behoben','Abgeschlossen','Fertig')
-$doneItems = @($workItems | Where-Object { $doneStates -contains $_.State })
-$openItems = @($workItems | Where-Object { $doneStates -notcontains $_.State })
+# Nur die gebuchte Ebene, sonst zaehlt jede Stunde doppelt (siehe Select-BookedItems).
+# $workItems bleibt vollstaendig fuer Kennzahlen ohne Aufwandsbezug.
+$bookedItems = Select-BookedItems -Items $workItems
+$doneItems = @($bookedItems | Where-Object { $doneStates -contains $_.State })
+$openItems = @($bookedItems | Where-Object { $doneStates -notcontains $_.State })
 
 # 1) Geplant vs. tatsaechlich
-$estItems = @($workItems | Where-Object { $_.Original -gt 0 })
+$estItems = @($bookedItems | Where-Object { $_.Original -gt 0 })
 $totalPlanned = ($estItems | Measure-Object Original -Sum).Sum
 $totalActual  = ($estItems | Measure-Object Completed -Sum).Sum
 $overallAccuracy = if ($totalPlanned -gt 0) { 100 * $totalActual / $totalPlanned } else { 0 }
 $onBudget = @($estItems | Where-Object { $_.Completed -le $_.Original * 1.10 -and $_.Completed -gt 0 }).Count
 $budgetPct = if ($estItems.Count -gt 0) { 100 * $onBudget / $estItems.Count } else { 0 }
+$soloStats = Get-SoloStats -EstItems $estItems
 
 # groesste Abweichungen
 $deviations = $estItems | Where-Object { $_.Completed -gt 0 } |
@@ -934,6 +1197,37 @@ $csPerMonth = if ($activeMonths -gt 0) { $csTotal / $activeMonths } else { 0 }
 # ---------------------------------------------------------------------------
 
 $accClass = if ($overallAccuracy -le 105 -and $overallAccuracy -ge 90) { 'good' } elseif ($overallAccuracy -le 120) { 'warn' } else { 'bad' }
+
+# Hinweiskasten zu uebernommenen Aufgaben (nur mit -WithHandovers)
+$soloHtml = ''
+if ($soloStats) {
+    $soloAccTxt = "$(fmt $soloStats.Accuracy 0) %"
+    $soloSaldo  = if ($soloStats.Saldo -ge 0) { "+$(fmt $soloStats.Saldo 0)" } else { fmt $soloStats.Saldo 0 }
+    $gesSaldo   = $totalActual - $totalPlanned
+    $gesSaldoTxt = if ($gesSaldo -ge 0) { "+$(fmt $gesSaldo 0)" } else { fmt $gesSaldo 0 }
+    $soloHtml = @"
+  <section class="card">
+    <h2>&#220;bernommene Aufgaben</h2>
+    <p class="desc">Das Feld <code>AssignedTo</code> nennt nur den <b>heutigen</b> Bearbeiter, die gebuchten Ist-Stunden sind aber die
+       Summe aller Beteiligten. Wer eine angefangene Aufgabe &#252;bernimmt, erbt den Aufwand seines Vorg&#228;ngers.
+       Deshalb wurde die Revisionshistorie ausgewertet und jede Buchung der Person zugeordnet, der die Aufgabe
+       zum Buchungszeitpunkt zugewiesen war. Ein blo&#223;er Zuweisungswechsel gilt dabei <b>nicht</b> als Mitarbeit.</p>
+    <table>
+      <tbody>
+        <tr><th>Gesch&#228;tzte Aufgaben mit Historie</th><td class="num">$($soloStats.TotalCount)</td></tr>
+        <tr><th>davon mit fremder Stundenbuchung</th><td class="num">$($soloStats.SharedCount)</td></tr>
+        <tr><th>fremde Stunden in den eigenen Zahlen</th><td class="num">$(fmt $soloStats.ForeignHours 0) h</td></tr>
+        <tr><th>Sch&#228;tzgenauigkeit, alle Aufgaben</th><td class="num">$(fmt $overallAccuracy 0) %</td></tr>
+        <tr><th><b>Sch&#228;tzgenauigkeit, nur allein bearbeitet</b><br><span class="desc">$($soloStats.Count) Aufgaben, $(fmt $soloStats.Planned 0) h geplant</span></th><td class="num"><b>$soloAccTxt</b></td></tr>
+        <tr><th>Saldo Ist minus Plan, alle Aufgaben</th><td class="num">$gesSaldoTxt h</td></tr>
+        <tr><th><b>Saldo Ist minus Plan, nur allein bearbeitet</b></th><td class="num"><b>$soloSaldo h</b></td></tr>
+      </tbody>
+    </table>
+    <p class="desc"><b>Grenze der Methode:</b> Sichtbar ist nur, was heute dieser Person zugewiesen ist. Eigene Arbeit auf Aufgaben,
+       die inzwischen bei jemand anderem liegen, taucht in keiner Richtung auf.</p>
+  </section>
+"@
+}
 
 # KPI-Karten
 $kpis = @(
@@ -1007,7 +1301,7 @@ $html = @"
        <b>$(fmt $budgetPct 0) %</b> der Aufgaben lagen im Rahmen der Sch&#228;tzung (&plusmn;10 %).</p>
     $chartPlanActual
   </section>
-
+$soloHtml
   <section class="card">
     <h2>Gr&#246;&#223;te Sch&#228;tzabweichungen</h2>
     <p class="desc">Aufgaben mit der gr&#246;&#223;ten Differenz zwischen Plan und Ist. Negative Werte = schneller als geplant.</p>
@@ -1045,7 +1339,8 @@ $html = @"
 
   <section class="card">
     <h2>Alle Aufgaben im Detail</h2>
-    <p class="desc">$($workItems.Count) Aufgaben im Zeitraum, neueste zuerst.</p>
+    <p class="desc">$($workItems.Count) Vorg&#228;nge im Zeitraum &#252;ber alle Vorgangsarten, neueste zuerst.
+    In die Aufwandskennzahlen gehen davon <b>$($bookedItems.Count)</b> ein &#8211; $(Esc (Get-TypeScopeNote))</p>
     <div class="scroll">
       <table>
         <thead><tr><th>ID</th><th>Projekt</th><th>Typ</th><th>Titel</th><th>Status</th><th class="num">Plan (h)</th><th class="num">Ist (h)</th><th>Abgeschlossen</th></tr></thead>
@@ -1080,6 +1375,10 @@ Write-Host ""
 Write-Host "Uebersicht:" -ForegroundColor Cyan
 Write-Host ("  Aufgaben erledigt : {0}" -f $doneItems.Count)
 Write-Host ("  Geplant / Ist     : {0} h / {1} h  (Genauigkeit {2} %)" -f (fmt $totalPlanned 1), (fmt $totalActual 1), (fmt $overallAccuracy 0))
+if ($soloStats) {
+    Write-Host ("  ohne Uebernahmen  : {0} % ueber {1} allein bearbeitete Aufgaben ({2} h fremde Stunden ausgeklammert)" -f `
+        (fmt $soloStats.Accuracy 0), $soloStats.Count, (fmt $soloStats.ForeignHours 0))
+}
 Write-Host ("  Termintreue       : {0} von {1} puenktlich" -f $onTime, ($onTime + $late))
 Write-Host ("  Projekte          : {0}" -f $projectCount)
 Write-Host ("  Changesets        : {0}" -f $csTotal)

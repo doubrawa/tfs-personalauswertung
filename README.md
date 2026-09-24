@@ -41,13 +41,18 @@ Der Report enthält: KPI-Karten, „Geplant vs. tatsächlich" pro Monat, größt
 Schätzabweichungen, Termintreue, erledigte Aufgaben pro Monat, Code-Aktivität (TFVC)
 und eine Detailtabelle aller Aufgaben.
 
-## Zwei Entwickler vergleichen
+## Mehrere Entwickler vergleichen
+
+`-Developers` nimmt **beliebig viele** Einträge – ab zwei schaltet das Skript in den
+Vergleichsmodus. Tabelle, Diagramme und Detailblöcke wachsen mit.
 
 ```powershell
 $cred = Get-Credential   # falls Windows-Login nicht greift (Basic-Auth)
 .\TfsPersonalReport.ps1 -CollectionUrl "http://tfs-server:8080/tfs/DefaultCollection" -Credential $cred -Open -Developers @(
-  @{ Name='Entwickler A'; AssignedTo='@Me';           Tfvc='DOMAIN\usera'; Hours=25 },
-  @{ Name='Entwickler B'; AssignedTo='Vorname Nachname'; Tfvc='DOMAIN\userb'; Hours=40 }
+  @{ Name='Ich';          AssignedTo='@Me';               Tfvc='DOMAIN\usera'; Hours=25 },
+  @{ Name='Kollege B';    AssignedTo='Vorname Nachname';  Tfvc='DOMAIN\userb'; Hours=40 },
+  @{ Name='Kollegin C';   AssignedTo='Vorname Nachname2'; Tfvc='DOMAIN\userc'; Hours=30 },
+  @{ Name='Kollege D';    AssignedTo='Vorname Nachname3'; Tfvc='DOMAIN\userd'; Hours=40 }
 )
 ```
 
@@ -63,6 +68,18 @@ Vollzeit fair vergleichbar sind. Der absolute Wert bleibt sichtbar. Quoten
 (Schätzgenauigkeit, Termintreue) und Stundenwerte werden **nicht** hochgerechnet.
 Zusätzlich enthält der Vergleichsreport pro Entwickler einen vollständigen Detailblock.
 
+**Grün markiert** ist jeweils der günstigste Wert über alle Beteiligten; bei Gleichstand
+wird nichts hervorgehoben. Die Farbreihe der Diagramme reicht für acht Personen und
+wiederholt sich danach. Ein Probelauf ohne TFS-Zugang:
+
+```powershell
+.\TfsPersonalReport.ps1 -Demo -Compare -Open
+```
+
+Jede weitere Person kostet einen vollständigen Datenabruf – bei `-WithHandovers`
+zusätzlich einen Request je geschätzter Aufgabe. Bei mehr als vier Personen lohnt es
+sich, den Zeitraum über `-Months` klein zu halten.
+
 ## Parameter (Auswahl)
 
 | Parameter | Bedeutung | Standard |
@@ -77,9 +94,65 @@ Zusätzlich enthält der Vergleichsreport pro Entwickler einen vollständigen De
 | `-FteHours` | Vollzeit-Referenz für die Normierung | `40` |
 | `-ApiVersion` | REST-API-Version | `5.0` |
 | `-IncludeChangesetFiles` | zählt geänderte Dateien je Changeset (langsamer) | aus |
+| `-WithHandovers` | rechnet übernommene Aufgaben heraus (siehe unten, deutlich langsamer) | aus |
+| `-BookedType` | Vorgangsart, auf die Zeit gebucht wird (siehe unten) | `Aufgabe` |
+| `-AllTypes` | schaltet den Typfilter ab – zählt alle Vorgangsarten | aus |
 | `-SkipCertCheck` | ignoriert Zertifikatsfehler (selbstsigniertes HTTPS) | aus |
 | `-Demo` / `-Compare` | Beispieldaten / Vergleichslayout | aus |
 | `-Open` | Report nach Erstellung öffnen | aus |
+
+## Nur die gebuchte Ebene zählt (`-BookedType`)
+
+Im TFS werden die Aufwandsfelder `OriginalEstimate` und `CompletedWork` auf den
+Elternvorgang **hochgerechnet**: Eine User Story oder ein Fehlerbericht trägt die Summe
+seiner Unteraufgaben. Gebucht wird aber nur auf der untersten Ebene. Wer beide Ebenen in
+dieselbe Summe wirft, **zählt jede Stunde zweimal** — mit Abweichungen von über 100 %
+in den Kennzahlen.
+
+Deshalb zählen alle Aufwandskennzahlen nur Vorgänge vom Typ **`Aufgabe`**. Der Report
+weist die Zahl der berücksichtigten Vorgänge aus und nennt den Grund.
+
+Nicht betroffen ist die **fachliche Breite** (Anzahl bedienter Projekte): Dort entsteht
+keine Doppelzählung, und eine User Story im Projekt X belegt die Einarbeitung genauso wie
+ihre Unteraufgabe. Diese Kennzahl zählt weiterhin über alle Vorgangsarten.
+
+Heißt der Typ in der eigenen Collection anders — englische Prozessvorlagen nennen ihn
+`Task` —, meldet das Skript das beim Lauf und nennt die vorhandenen Typen:
+
+```powershell
+.\TfsPersonalReport.ps1 -CollectionUrl "http://tfs:8080/tfs/DefaultCollection" -BookedType "Task"
+```
+
+`-AllTypes` schaltet den Filter ab. Das ist nur sinnvoll, wenn in der Collection
+tatsächlich auf jeder Ebene direkt gebucht wird; sonst sind die Ergebnisse doppelt gezählt.
+
+## Übernommene Aufgaben (`-WithHandovers`)
+
+`[System.AssignedTo]` nennt immer nur den **heutigen** Bearbeiter, `CompletedWork` ist
+dagegen die **Gesamtbuchung aller Beteiligten**. Wer eine angefangene Aufgabe übernimmt,
+erbt damit den Aufwand seines Vorgängers und sieht in der Schätzgenauigkeit schlechter
+aus, als er gearbeitet hat — wer abgibt, verliert seine Stunden ganz aus der Statistik.
+
+Mit `-WithHandovers` holt das Skript je geschätzter Aufgabe die Revisionshistorie
+(`_apis/wit/workitems/{id}/updates`) und ordnet jede Stundenbuchung der Person zu, der
+die Aufgabe **zum Buchungszeitpunkt** zugewiesen war. Der Report zeigt die
+Schätzgenauigkeit dann zusätzlich nur über die allein bearbeiteten Aufgaben.
+
+Wichtig: Ein bloßer Zuweisungswechsel zählt **nicht** als Mitarbeit. Läuft die
+Ticketverteilung über ein zwischengeschaltetes Konto, hält dieses viele Aufgaben, bucht
+darauf aber nie Stunden. Maßgeblich ist deshalb allein, ob jemand anderes *Stunden
+gebucht* hat.
+
+Kosten: ein API-Aufruf je geschätzter Aufgabe — rund **8 Minuten für 500 Aufgaben**.
+Deshalb optional.
+
+Grenze: Sichtbar ist nur, was heute der ausgewerteten Person zugewiesen ist. Eigene
+Arbeit auf Aufgaben, die inzwischen bei jemand anderem liegen, taucht in keiner
+Richtung auf.
+
+```powershell
+.\TfsPersonalReport.ps1 -CollectionUrl "http://tfs:8080/tfs/DefaultCollection" -WithHandovers -Open
+```
 
 ## Authentifizierung
 
