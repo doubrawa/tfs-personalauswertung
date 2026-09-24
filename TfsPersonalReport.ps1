@@ -210,7 +210,13 @@ function Invoke-Tfs {
         ErrorAction = 'Stop'
     }
     if (-not $Pat -and -not $Credential) { $params['UseDefaultCredentials'] = $true }
-    if ($Body) { $params['Body'] = ($Body | ConvertTo-Json -Depth 6) }
+    if ($Body) {
+        # PS 5.1 sendet einen String-Body nicht als UTF-8. Ein Umlaut in der WIQL - etwa ein
+        # Anzeigename wie 'Kuehn' mit echtem ue - quittiert der Server dann mit 400 Bad Request.
+        # Deshalb ausdruecklich als UTF-8-Bytes mit Zeichensatzangabe.
+        $params['ContentType'] = 'application/json; charset=utf-8'
+        $params['Body'] = [System.Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 6))
+    }
     return Invoke-RestMethod @params
 }
 
