@@ -200,6 +200,10 @@ $script:DataQualityWarnPct = 50
 $script:OpenAgeDays        = 90
 # Ab dieser Schaetzung gilt eine Aufgabe als gross - ueber einem Arbeitstag laufen Schaetzungen oft aus dem Ruder.
 $script:LargeTaskHours     = 8
+# Grundbreite der Diagramme (SVG-viewBox) fuer eine volle Kartenbreite. Die SVGs skalieren auf die Karte -
+# passt die Grundbreite nicht zur Karte, wachsen Schrift und Hoehe mit. Der Vergleich ist breiter (siehe .wide).
+$script:ChartW             = 860
+$script:ChartWWide         = 1480
 
 function Select-BookedItems {
     param($Items)
@@ -1279,7 +1283,7 @@ function New-MultiBarChart {
     if ($reihen.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
     $n = $Labels.Count
     $k = $reihen.Count
-    $w = [math]::Max(860, [int](($k * 15 + 26) * $n + 58))
+    $w = [math]::Max($script:ChartW, [int](($k * 15 + 26) * $n + 58))
     $h = 320; $padL = 44; $padR = 14; $padT = 14; $padB = 52
     $plotW = $w - $padL - $padR; $plotH = $h - $padT - $padB
     $alle = @($reihen | ForEach-Object { $_.Values })
@@ -1333,7 +1337,7 @@ function New-BarChart {
     $n = $Labels.Count
     $maxLen = ($Labels | ForEach-Object { "$_".Length } | Measure-Object -Maximum).Maximum
     $rotate = ($n -gt 6) -or ($maxLen -gt 9)
-    $w = 860; $padL = 44; $padR = 14; $padT = 14; $padB = if ($rotate) { 96 } else { 46 }
+    $w = $script:ChartW; $padL = 44; $padR = 14; $padT = 14; $padB = if ($rotate) { 96 } else { 46 }
     $h = $padT + 230 + $padB
     $plotW = $w - $padL - $padR; $plotH = $h - $padT - $padB
     $max = Get-NiceMax (($Values | Measure-Object -Maximum).Maximum)
@@ -1375,7 +1379,7 @@ function New-BarChart {
 function New-MultiLineChart {
     # Werte duerfen $null sein (nicht erhoben, etwa ein Quartal ohne geschaetzte Aufgabe): Dort setzt
     # die Linie aus, statt auf null zu fallen. RefLine zeichnet eine gestrichelte Bezugslinie (100 %).
-    param([string[]]$Labels, [hashtable[]]$Series, [string]$Unit = '', [int]$Width = 860, [int]$Height = 300,
+    param([string[]]$Labels, [hashtable[]]$Series, [string]$Unit = '', [int]$Width = $script:ChartW, [int]$Height = 300,
           [double]$RefLine = -1)
     if (-not $Labels -or $Labels.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
     $reihen = @($Series | Where-Object { $_ })
@@ -1449,7 +1453,7 @@ function New-MultiLineChart {
 function New-StackedBarChart {
     param([string[]]$Rows, [hashtable[]]$Segments, [object[]]$Values, [string]$Unit = 'h')
     if (-not $Rows -or $Rows.Count -eq 0 -or -not $Segments) { return '<p class="empty">Keine Daten.</p>' }
-    $labelW = 190; $barW = 570; $sumW = 100; $rowH = 38; $barH = 26; $padT = 6
+    $labelW = 190; $sumW = 100; $barW = $script:ChartW - $labelW - $sumW; $rowH = 38; $barH = 26; $padT = 6
     $w = $labelW + $barW + $sumW; $h = $padT * 2 + $Rows.Count * $rowH
     $sb = [System.Text.StringBuilder]::new()
     [void]$sb.Append("<svg viewBox='0 0 $w $h' class='chart' preserveAspectRatio='xMidYMid meet'>")
@@ -1488,7 +1492,7 @@ function New-StackedBarChart {
 function New-LineChart {
     param([string[]]$Labels, [double[]]$Values, [string]$Color = '#16a34a')
     if (-not $Labels -or $Labels.Count -eq 0) { return '<p class="empty">Keine Daten.</p>' }
-    $w = 860; $h = 280; $padL = 44; $padR = 14; $padT = 14; $padB = 46
+    $w = $script:ChartW; $h = 280; $padL = 44; $padR = 14; $padT = 14; $padB = 46
     $plotW = $w - $padL - $padR; $plotH = $h - $padT - $padB
     $max = Get-NiceMax (($Values | Measure-Object -Maximum).Maximum)
     $n = $Labels.Count
@@ -1547,6 +1551,7 @@ function Get-ReportCss {
 body{margin:0;background:var(--bg);color:var(--ink);
   font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.5}
 .wrap{max-width:1080px;margin:0 auto;padding:32px 24px 64px}
+.wrap.wide{max-width:1600px}
 header.hero{background:linear-gradient(135deg,#1e3a8a,#2563eb);color:#fff;border-radius:18px;
   padding:28px 32px;box-shadow:0 10px 30px rgba(37,99,235,.25);margin-bottom:24px}
 header.hero h1{margin:0 0 4px;font-size:26px;font-weight:700}
@@ -1565,6 +1570,7 @@ section.card{background:var(--card);border-radius:16px;padding:22px 24px;margin-
 section.card h2{margin:0 0 4px;font-size:18px}
 section.card .desc{color:var(--muted);font-size:13px;margin:0 0 16px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
 .split{display:grid;grid-template-columns:240px 1fr;gap:24px;align-items:center}
 .chart{width:100%;height:auto}
 .grid{stroke:var(--line);stroke-width:1}
@@ -1606,7 +1612,8 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:24px}
 .punkte ul{margin:0;padding-left:18px}
 .punkte li{font-size:13.5px;margin:4px 0;line-height:1.5}
 .kern{font-size:15px;font-weight:600;margin:4px 0 12px;padding:10px 14px;background:#eff6ff;border-left:4px solid var(--blue);border-radius:6px}
-@media (max-width:780px){.kpis{grid-template-columns:repeat(2,1fr)}.grid2,.split{grid-template-columns:1fr}}
+@media (max-width:1400px){.grid3{grid-template-columns:1fr 1fr}}
+@media (max-width:780px){.kpis{grid-template-columns:repeat(2,1fr)}.grid2,.grid3,.split{grid-template-columns:1fr}}
 @media print{
   body{background:#fff}.wrap{max-width:none;padding:0}
   header.hero{box-shadow:none}section.card,.kpi{box-shadow:none;border:1px solid var(--line)}
@@ -2301,7 +2308,7 @@ $AfterTable
       Die Kapazit&auml;t ist die heutige &ndash; wer erst im Laufe des Jahres dazukam, dr&uuml;ckt die fr&uuml;hen Quartale.
       Sprints z&auml;hlen im Quartal, in dem sie endeten. L&uuml;cken in einer Linie: im Quartal nicht erhoben.
       Buchungs- und Entwicklungsanteil zeigen, ob sich Datenpflege oder Art der Arbeit verschieben &ndash; beides erkl&auml;rt Spr&uuml;nge in den anderen Kurven.</p>
-    <div class="grid2">
+    <div class="grid3">
       <div><h3 class="chart-h">Geliefertes Planvolumen je Monat ($normHinweis)</h3>$chartQPlan</div>
       <div><h3 class="chart-h">Sch&auml;tzgenauigkeit (gestrichelt: 100 % = punktgenau)</h3>$chartQAcc</div>
       <div><h3 class="chart-h">Abdeckung der Arbeitszeit</h3>$chartQCov</div>
@@ -2620,6 +2627,8 @@ if ($wantCompare) {
         }
     }
     $css = Get-ReportCss
+    # Vergleich: breite Desktop-Ansicht (.wrap.wide), Diagramme mit passender Grundbreite
+    $script:ChartW = $script:ChartWWide
     # Unter der Tabelle: erst die Deutung der Zahlen, dann ihre Grenzen
     $unterTabelle = (Build-FindingsSection $Findings) + (Build-LimitationsSection $Limitations)
     $bodyInner = Build-CompareBody $cmp $monthList $FteHours -AfterTable $unterTabelle -WorkDaysPerYear $WorkDaysPerYear -GitProjects $GitProjects
@@ -2643,7 +2652,7 @@ if ($wantCompare) {
 <title>$berichtName $($projLabel)</title>
 <style>$css</style></head>
 <body>
-<div class="wrap">
+<div class="wrap wide">
   <header class="hero">
     <h1>$berichtName</h1>
     <div class="meta">$namenTxt &nbsp;|&nbsp; Projekt: <b>$($projLabel)</b> &nbsp;|&nbsp; Zeitraum: <b>$periodTxt</b> ($Months Monate) &nbsp;|&nbsp; erstellt am $genDate</div>
