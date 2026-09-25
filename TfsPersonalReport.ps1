@@ -1665,6 +1665,10 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:24px}
 .punkte h3{font-size:14px;margin:12px 0 4px}
 .punkte ul{margin:0;padding-left:18px}
 .punkte li{font-size:13.5px;margin:4px 0;line-height:1.5}
+.punkte.tabellen{margin-bottom:10px}
+.punkte.tabellen ul,.punkte.tabellen .gruppentext{max-width:1100px}
+.punkte .gruppentext{font-size:13.5px;margin:4px 0 8px;line-height:1.5}
+table.mini{width:auto;min-width:560px;margin:4px 0 10px}
 .kern{font-size:15px;font-weight:600;margin:4px 0 12px;padding:10px 14px;background:#eff6ff;border-left:4px solid var(--blue);border-radius:6px}
 @media (max-width:1400px){.grid3{grid-template-columns:1fr 1fr}}
 @media (max-width:780px){.kpis{grid-template-columns:repeat(2,1fr)}.grid2,.grid3,.split{grid-template-columns:1fr}}
@@ -1993,29 +1997,50 @@ function Build-PointsSection {
     <#
       Abschnitt aus Gruppen mit Titel und Punkten - fuer Erkenntnisse und Grenzen einer Auswertung. Die Inhalte
       kommen vom Aufrufer, weil sie an den Daten eines Laufs haengen (Quoten, Teamnamen) und nicht ins
-      Werkzeug gehoeren. Je Gruppe Titel/Punkte (oder Title/Items); ein reiner Text wird als Kernaussage
-      vor die Gruppen gesetzt.
+      Werkzeug gehoeren. Je Gruppe Titel/Punkte (oder Title/Items), optional Text davor und eine Tabelle
+      (Tabelle.Spalten, Tabelle.Zeilen); ein reiner Text wird als Kernaussage vor die Gruppen gesetzt.
     #>
     param([string]$Title, [string]$Description, [object[]]$Groups)
     $eintraege = @($Groups | Where-Object { $_ })
     if ($eintraege.Count -eq 0) { return '' }
     $kern = ($eintraege | Where-Object { $_ -is [string] } | ForEach-Object { "<p class='kern'>$(Esc $_)</p>" }) -join "`n"
-    $bloecke = ($eintraege | Where-Object { $_ -isnot [string] } | ForEach-Object {
+    $gruppen = @($eintraege | Where-Object { $_ -isnot [string] } | ForEach-Object {
         $titel  = if ($_.Titel) { [string]$_.Titel } else { [string]$_.Title }
         $punkte = if ($_.Punkte) { @($_.Punkte) } else { @($_.Items) }
         $li = ($punkte | Where-Object { $_ } | ForEach-Object { "<li>$(Esc ([string]$_))</li>" }) -join ''
-        "<div><h3>$(Esc $titel)</h3><ul>$li</ul></div>"
-    }) -join "`n"
+        $liste = if ($li) { "<ul>$li</ul>" } else { '' }
+        $text = if ($_.Text) { "<p class='gruppentext'>$(Esc ([string]$_.Text))</p>" } else { '' }
+        $tabelle = if ($_.Tabelle) { ConvertTo-PointsTable $_.Tabelle } else { '' }
+        [pscustomobject]@{ Html = "<div><h3>$(Esc $titel)</h3>$text$tabelle$liste</div>"; MitTabelle = [bool]$tabelle }
+    })
+    # Gruppen mit Tabelle in einem eigenen Raster oben: Im gemeinsamen Raster erzwaenge eine Gruppe ueber die
+    # volle Breite so viele Spalten, dass die Listen daneben schmal wuerden und die halbe Breite leer bliebe.
+    $mitTabelle = ($gruppen | Where-Object { $_.MitTabelle } | ForEach-Object { $_.Html }) -join "`n"
+    $ohneTabelle = ($gruppen | Where-Object { -not $_.MitTabelle } | ForEach-Object { $_.Html }) -join "`n"
+    $tabellenRaster = if ($mitTabelle) { "<div class='punkte tabellen'>$mitTabelle</div>" } else { '' }
     return @"
   <section class="card">
     <h2>$Title</h2>
     <p class="desc">$Description</p>
     $kern
+    $tabellenRaster
     <div class="punkte">
-$bloecke
+$ohneTabelle
     </div>
   </section>
 "@
+}
+
+function ConvertTo-PointsTable {
+    <#  Tabelle einer Punkte-Gruppe: Spalten = Kopfzeile, Zeilen = Listen von Zellen; ab der zweiten Spalte rechtsbuendig.  #>
+    param($Tabelle)
+    $i = 0
+    $kopf = (@($Tabelle.Spalten) | ForEach-Object { $cls = if ($i++ -gt 0) { " class='num'" } else { '' }; "<th$cls>$(Esc ([string]$_))</th>" }) -join ''
+    $zeilen = (@($Tabelle.Zeilen) | ForEach-Object {
+        $j = 0
+        '<tr>' + ((@($_) | ForEach-Object { $cls = if ($j++ -gt 0) { " class='num'" } else { '' }; "<td$cls>$(Esc ([string]$_))</td>" }) -join '') + '</tr>'
+    }) -join ''
+    return "<table class='mini'><thead><tr>$kopf</tr></thead><tbody>$zeilen</tbody></table>"
 }
 
 function Build-FindingsSection {
