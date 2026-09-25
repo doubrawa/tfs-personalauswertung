@@ -6,6 +6,11 @@
 
       .\Teamvergleich_starten.ps1
       .\Teamvergleich_starten.ps1 -Open
+      .\Teamvergleich_starten.ps1 -RefreshCache
+
+  Die Rohdaten vom Server landen im Ordner "cache" (von Git ausgeschlossen). Ein weiterer Lauf
+  innerhalb von 24 Stunden ("CacheMaxAgeHours" in der Konfiguration) rechnet daraus in rund einer
+  Minute statt 20 neu zu laden - fuer Text- und Layoutaenderungen. -RefreshCache laedt frisch.
 
   Quelltext bewusst ASCII: PS 5.1 liest BOM-lose Skripte als ANSI. Namen mit Umlauten
   kommen deshalb aus der JSON-Datei (UTF-8), nie aus diesem Skript.
@@ -13,7 +18,8 @@
 param(
     [string]$ConfigFile = (Join-Path $PSScriptRoot 'Teamvergleich.config.json'),
     [switch]$ShowMembers,
-    [switch]$Open
+    [switch]$Open,
+    [switch]$RefreshCache
 )
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $ConfigFile)) { throw "Konfiguration nicht gefunden: $ConfigFile" }
@@ -54,10 +60,12 @@ $params = @{
     OutFile       = $out
     ShowMembers   = [bool]$ShowMembers
     Open          = [bool]$Open
+    CacheDir      = Join-Path $PSScriptRoot 'cache'
+    RefreshCache  = [bool]$RefreshCache
 }
-# Optionale Felder nur, wenn gesetzt - sonst gelten die Vorgaben des Werkzeugs (12 Monate, 40 h, api-version).
+# Optionale Felder nur, wenn gesetzt - sonst gelten die Vorgaben des Werkzeugs (12 Monate, 40 h, api-version, 24 h).
 # Ein fehlendes Feld als 0 oder leer weiterzureichen hiesse: leerer Bericht, lauter Nullen, HTTP 400.
-foreach ($feld in 'ApiVersion', 'FteHours', 'Months') {
+foreach ($feld in 'ApiVersion', 'FteHours', 'Months', 'CacheMaxAgeHours') {
     if ($null -ne $cfg.$feld -and "$($cfg.$feld)" -ne '') { $params[$feld] = $cfg.$feld }
 }
 # Git-Repositories dieser Projekte zaehlen als eigene Zeile "Git-Commits"; "*" = alle Projekte

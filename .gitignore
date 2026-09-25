@@ -3,6 +3,8 @@
 /*.html
 # Lokale Teamvergleich-Konfiguration (Namen, Rollen, Wochenstunden)
 Teamvergleich.config.json
+# Zwischenspeicher der Rohdaten vom Server (-CacheDir): echte Namen und Vorgaenge
+/cache/
 
 # Anmeldedaten / Secrets
 tfs_cred.xml

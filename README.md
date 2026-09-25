@@ -241,6 +241,14 @@ Zweigstatistik (383 Repositories, davon 74 aktiv: rund neun Minuten). Forks teil
 ihrem Original – die Commit-Id entdoppelt sie. Aus TFVC portierte Changesets
 erkennt es am TFVC-Pfad am Textanfang (`[$/…]`) – die `git-tfs-id` am Textende kürzt die Liste weg.
 
+**Zwischenspeicher (`-CacheDir`):** Ein voller Teamvergleich lädt rund 20 Minuten – gut die Hälfte
+für die Revisionshistorie, gut ein Drittel für Git. Mit `-CacheDir` legt das Skript die Rohdaten je
+Quelle ab (Historie, Git, Aufgaben und Changesets je Person, Sprint-Zeitplan) und rechnet beim
+nächsten Lauf daraus, solange der Stand höchstens `-CacheMaxAgeHours` alt ist (Standard 24).
+Text- und Layoutänderungen brauchen so keinen Neuabruf. `-RefreshCache` lädt frisch; der Bericht
+nennt in der Kopfzeile den Datenstand, wenn er aus dem Zwischenspeicher kommt. `Teamvergleich_starten.ps1`
+nutzt den Ordner `cache` – er enthält echte Namen und Vorgänge und ist von Git ausgeschlossen.
+
 ## Parameter (Auswahl)
 
 | Parameter | Bedeutung | Standard |
@@ -264,6 +272,7 @@ erkennt es am TFVC-Pfad am Textanfang (`[$/…]`) – die `git-tfs-id` am Texten
 | `-DeliveryTypes` | Vorgangsarten, die als Lieferung gezählt werden (mit `-WithHistory`) | `'User Story','Fehler'` |
 | `-QaRolePattern` | Rolle der Qualitätssicherung: gilt nicht als Umsetzer, zählt als QS-Abnahme | `'Qualit\|\bQS\b\|Tester'` |
 | `-GitProjects` | Projekte, deren Git-Repositories als Zeile „Git-Commits" zählen (Vergleichsmodus); `'*'` für alle Projekte der Collection | – (keine Git-Zeile) |
+| `-CacheDir` / `-CacheMaxAgeHours` / `-RefreshCache` | Zwischenspeicher der Rohdaten, Höchstalter in Stunden, frisch laden | – / `24` / aus |
 | `-BookedType` | Vorgangsart, auf die Zeit gebucht wird (siehe unten) | `Aufgabe` |
 | `-AllTypes` | schaltet den Typfilter ab – zählt alle Vorgangsarten | aus |
 | `-SkipCertCheck` | ignoriert Zertifikatsfehler (selbstsigniertes HTTPS) | aus |

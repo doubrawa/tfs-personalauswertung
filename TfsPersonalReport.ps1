@@ -91,6 +91,19 @@
     Commits einen Aufruf (Richtwert: eEvolution Web mit gut 200 Zweigen rund 2 Minuten, alle 383
     Repositories der Collection rund 9 Minuten).
 
+.PARAMETER CacheDir
+    Vergleichsmodus: Ordner fuer einen Zwischenspeicher der Rohdaten vom Server (Revisionshistorie,
+    Git-Commits, Aufgaben und Changesets je Person, Sprint-Zeitplan). Ein zweiter Lauf fuer Text- oder
+    Layoutaenderungen rechnet dann aus den gespeicherten Daten statt 20 Minuten neu zu laden. Ohne
+    Angabe wird nichts gespeichert. Die Dateien enthalten echte Namen und Vorgaenge: lokal halten und
+    von Git ausschliessen. Der Bericht nennt den Datenstand, wenn er aus dem Zwischenspeicher kommt.
+
+.PARAMETER CacheMaxAgeHours
+    Hoechstalter eines gespeicherten Stands in Stunden (Standard 24); aelteres wird neu geladen.
+
+.PARAMETER RefreshCache
+    Laedt alles frisch vom Server und ueberschreibt den Zwischenspeicher.
+
 .PARAMETER SkipCertCheck
     Ignoriert Zertifikatsfehler (selbstsigniertes HTTPS im Firmennetz).
 
@@ -140,6 +153,9 @@ param(
     [string[]]$DeliveryTypes = @('User Story', 'Fehler'),
     [string]$QaRolePattern = 'Qualit|\bQS\b|Tester',
     [string[]]$GitProjects = @(),
+    [string]$CacheDir,
+    [double]$CacheMaxAgeHours = 24,
+    [switch]$RefreshCache,
     [string]$BookedType = 'Aufgabe',
     [switch]$AllTypes,
     [switch]$SkipCertCheck,
@@ -204,6 +220,12 @@ $script:LargeTaskHours     = 8
 # passt die Grundbreite nicht zur Karte, wachsen Schrift und Hoehe mit. Der Vergleich ist breiter (siehe .wide).
 $script:ChartW             = 860
 $script:ChartWWide         = 1480
+# Zwischenspeicher der Rohdaten (-CacheDir). CacheStand = aeltester verwendete Stand, fuer den Bericht.
+$script:CacheDir           = [string]$CacheDir
+$script:CacheMaxAgeHours   = $CacheMaxAgeHours
+$script:RefreshCache       = [bool]$RefreshCache
+$script:CacheStand         = $null
+if ($script:CacheDir -and -not (Test-Path $script:CacheDir)) { New-Item -ItemType Directory -Path $script:CacheDir | Out-Null }
 
 function Select-BookedItems {
     param($Items)
@@ -393,6 +415,38 @@ function Invoke-Tfs {
     $json = [System.Text.Encoding]::UTF8.GetString($antwort.RawContentStream.ToArray())
     if ([string]::IsNullOrWhiteSpace($json)) { return $null }
     return ($json | ConvertFrom-Json)
+}
+
+function Invoke-Cached {
+    <#
+      Ergebnis von -Loader - mit $script:CacheDir aus dem Zwischenspeicher, solange der Stand zu -Key
+      hoechstens $script:CacheMaxAgeHours alt ist; -RefreshCache laedt immer neu. Der Schluessel muss alles
+      enthalten, was das Ergebnis bestimmt (Quelle, Person, Zeitraum, Typen) - nicht aber das Datum: Ob
+      ein Stand noch taugt, entscheidet sein Alter.
+      Clixml, weil Datum, Zahl und Hashtable mit ihrem Typ zurueckkommen. Die Huelle @{ Wert } speichert
+      auch "kein Ergebnis"; die Tiefe reicht fuer Historie -> Revisionsliste -> Revision -> Feld.
+      Lokale Namen mit Praefix "cache": Der Loader sieht per dynamischem Scope die Variablen dieser Funktion.
+    #>
+    param([string]$Key, [scriptblock]$Loader)
+    if (-not $script:CacheDir) { return (& $Loader) }
+    $cacheHash  = [BitConverter]::ToString([System.Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($Key))).Replace('-', '').Substring(0, 10)
+    $cacheName  = (($Key -replace 'https?://[^|]*', '') -replace '[^A-Za-z0-9._-]+', '_').Trim('_')
+    if ($cacheName.Length -gt 80) { $cacheName = $cacheName.Substring(0, 80) }
+    $cacheDatei = Join-Path $script:CacheDir "$cacheName-$cacheHash.clixml"
+    if (-not $script:RefreshCache -and (Test-Path $cacheDatei)) {
+        $cacheZeit = (Get-Item $cacheDatei).LastWriteTime
+        if (((Get-Date) - $cacheZeit).TotalHours -le $script:CacheMaxAgeHours) {
+            if (-not $script:CacheStand -or $cacheZeit -lt $script:CacheStand) { $script:CacheStand = $cacheZeit }
+            Write-Host "     aus dem Zwischenspeicher (Stand $($cacheZeit.ToString('dd.MM. HH:mm')))" -ForegroundColor DarkGray
+            return (Import-Clixml -Path $cacheDatei).Wert
+        }
+    }
+    $cacheWert = & $Loader
+    # Keine Ausgabe ergibt AutomationNull - in der Huelle als leeres Objekt gespeichert, kaeme sie als ein
+    # Vorgang ohne Felder zurueck. Ein echtes $null wird als Nil gespeichert.
+    if ($null -eq $cacheWert) { $cacheWert = $null }
+    Export-Clixml -InputObject @{ Wert = $cacheWert } -Path $cacheDatei -Depth 8
+    return $cacheWert
 }
 
 # ---------------------------------------------------------------------------
@@ -2412,7 +2466,8 @@ if ($wantCompare) {
         if ($WithHistory -and -not $Demo) {
             # Einen Monat Vorlauf, damit der Stand am Beginn der ersten Sprints bekannt ist
             $historieAb  = $periodFrom.AddMonths(-1)
-            $alleRevisionen = Get-TaskRevisions -Base $base -Proj $Project -From $historieAb -ApiVer $ApiVersion -Types $DeliveryTypes
+            $alleRevisionen = Invoke-Cached -Key "revisionen|$base|$Project|$Months|$($DeliveryTypes -join ',')|$($script:BookedTypeName)|$($script:CountAllTypes)" -Loader {
+                Get-TaskRevisions -Base $base -Proj $Project -From $historieAb -ApiVer $ApiVersion -Types $DeliveryTypes }
             $historie    = if ($script:CountAllTypes) { $alleRevisionen } else { Select-RevisionsByType -Revisions $alleRevisionen -Types @($script:BookedTypeName) }
             $lieferung   = Get-DeliveryAttribution -Revisions (Select-RevisionsByType -Revisions $alleRevisionen -Types $DeliveryTypes) -From $periodFrom -QaAccounts $qaKonten
             Write-Host "     $(@($lieferung).Count) im Zeitraum erledigte Vorgaenge ($($DeliveryTypes -join ', ')) ihren Umsetzern zugeordnet." -ForegroundColor DarkGray
@@ -2420,7 +2475,7 @@ if ($wantCompare) {
             $iterIndex   = Get-IterationIndex -Revisions $historie
             $projekte = @($alleSprintPfade | ForEach-Object { ($_ -split '\\')[0] } | Where-Object { $_ } | Select-Object -Unique)
             $zeitplan = @(foreach ($p in $projekte) {
-                try { Get-IterationSchedule -Base $base -Proj $p -ApiVer $ApiVersion }
+                try { Invoke-Cached -Key "sprints|$base|$p" -Loader { Get-IterationSchedule -Base $base -Proj $p -ApiVer $ApiVersion } }
                 catch { Write-Warning "Sprint-Zeitplan von '$p' nicht ladbar ($($_.Exception.Message))." }
             })
         }
@@ -2428,7 +2483,8 @@ if ($wantCompare) {
         # Scheitert das Laden, entfaellt die Zeile - ein halbes Ergebnis saehe aus wie echte Zahlen.
         $gitCommits = $null
         if ($GitProjects -and -not $Demo) {
-            try { $gitCommits = @(Get-GitCommits -Base $base -Projects $GitProjects -From $periodFrom -To $periodTo -ApiVer $ApiVersion) }
+            try { $gitCommits = @(Invoke-Cached -Key "git|$base|$($GitProjects -join ',')|$Months" -Loader {
+                    Get-GitCommits -Base $base -Projects $GitProjects -From $periodFrom -To $periodTo -ApiVer $ApiVersion }) }
             catch { Write-Warning "Git-Commits nicht ladbar ($($_.Exception.Message)) - die Zeile Git-Commits entfaellt." }
         }
         $teamNr = 0
@@ -2478,8 +2534,9 @@ if ($wantCompare) {
                     if ($WithHandovers -and -not $d.Tfvc -and -not $d.Account) {
                         Write-Warning "$nm hat kein Tfvc-Konto. Mit -WithHandovers zaehlen seine Buchungen auf Aufgaben von Teamkollegen dann als teamfremd."
                     }
-                    $wi = Get-WorkItemData -Base $base -Proj $Project -Days $days -ApiVer $ApiVersion -AssignedTo $as
-                    try { $csx = Get-ChangesetData -Base $base -Author $tf -From $periodFrom -To $periodTo -ApiVer $ApiVersion -WithFiles:$IncludeChangesetFiles }
+                    $wi = Invoke-Cached -Key "aufgaben|$base|$Project|$as|$days" -Loader { Get-WorkItemData -Base $base -Proj $Project -Days $days -ApiVer $ApiVersion -AssignedTo $as }
+                    try { $csx = Invoke-Cached -Key "changesets|$base|$tf|$Months|$IncludeChangesetFiles" -Loader {
+                            Get-ChangesetData -Base $base -Author $tf -From $periodFrom -To $periodTo -ApiVer $ApiVersion -WithFiles:$IncludeChangesetFiles } }
                     catch { Write-Warning "Changesets fuer $nm nicht ladbar ($($_.Exception.Message))."; $csx = @() }
                     $members += @{ Name = $nm; Hours = $hrs; Role = [string]$d.Role; Account = (Get-MemberAccount $d); WorkItems = $wi; Changesets = $csx }
                 }
@@ -2585,7 +2642,8 @@ if ($wantCompare) {
         Write-Host "Lade Daten von $base (Vergleich) ..." -ForegroundColor Gray
         $wiederOffen = $null; $lieferung = $null
         if ($WithHistory) {
-            $alleRevisionen = Get-TaskRevisions -Base $base -Proj $Project -From $periodFrom.AddMonths(-1) -ApiVer $ApiVersion -Types $DeliveryTypes
+            $alleRevisionen = Invoke-Cached -Key "revisionen|$base|$Project|$Months|$($DeliveryTypes -join ',')|$($script:BookedTypeName)|$($script:CountAllTypes)" -Loader {
+                Get-TaskRevisions -Base $base -Proj $Project -From $periodFrom.AddMonths(-1) -ApiVer $ApiVersion -Types $DeliveryTypes }
             $historie    = if ($script:CountAllTypes) { $alleRevisionen } else { Select-RevisionsByType -Revisions $alleRevisionen -Types @($script:BookedTypeName) }
             $qaKonten    = @(foreach ($d in $Developers) { if ([string]$d.Role -match $QaRolePattern) { Get-MemberAccount $d } })
             $lieferung   = Get-DeliveryAttribution -Revisions (Select-RevisionsByType -Revisions $alleRevisionen -Types $DeliveryTypes) -From $periodFrom -QaAccounts $qaKonten
@@ -2593,7 +2651,8 @@ if ($wantCompare) {
         }
         $gitCommits = $null
         if ($GitProjects) {
-            try { $gitCommits = @(Get-GitCommits -Base $base -Projects $GitProjects -From $periodFrom -To $periodTo -ApiVer $ApiVersion) }
+            try { $gitCommits = @(Invoke-Cached -Key "git|$base|$($GitProjects -join ',')|$Months" -Loader {
+                    Get-GitCommits -Base $base -Projects $GitProjects -From $periodFrom -To $periodTo -ApiVer $ApiVersion }) }
             catch { Write-Warning "Git-Commits nicht ladbar ($($_.Exception.Message)) - die Zeile Git-Commits entfaellt." }
         }
         foreach ($d in $Developers) {
@@ -2602,7 +2661,7 @@ if ($wantCompare) {
             $tf = if ($d.Tfvc) { $d.Tfvc } else { $as }
             $hrs = Get-MemberHours $d $FteHours
             Write-Host "  Entwickler: $nm  (AssignedTo=$as, TFVC=$tf, $hrs h/Woche)" -ForegroundColor DarkGray
-            $wi = Get-WorkItemData -Base $base -Proj $Project -Days $days -ApiVer $ApiVersion -AssignedTo $as
+            $wi = Invoke-Cached -Key "aufgaben|$base|$Project|$as|$days" -Loader { Get-WorkItemData -Base $base -Proj $Project -Days $days -ApiVer $ApiVersion -AssignedTo $as }
             if ($WithHandovers) {
                 $estIds = Get-SoloCandidateIds -Items $wi -From $periodFrom
                 $besitz = if ($historie) {
@@ -2614,7 +2673,8 @@ if ($wantCompare) {
                 }
                 Add-HandoverInfo -Items $wi -Ownership $besitz
             }
-            try { $cs = Get-ChangesetData -Base $base -Author $tf -From $periodFrom -To $periodTo -ApiVer $ApiVersion -WithFiles:$IncludeChangesetFiles }
+            try { $cs = Invoke-Cached -Key "changesets|$base|$tf|$Months|$IncludeChangesetFiles" -Loader {
+                    Get-ChangesetData -Base $base -Author $tf -From $periodFrom -To $periodTo -ApiVer $ApiVersion -WithFiles:$IncludeChangesetFiles } }
             catch { Write-Warning "Changesets fuer $nm nicht ladbar ($($_.Exception.Message))."; $cs = @() }
             $m = Get-DevMetrics -Name $nm -WorkItems $wi -Changesets $cs -MonthList $monthList -DoneStates $doneStates -PeriodFrom $periodFrom -Reopened $wiederOffen
             $m | Add-Member Hours $hrs -Force
@@ -2645,6 +2705,8 @@ if ($wantCompare) {
     }
     # Freier Hinweis zur Methodik dieses Laufs (-Note), etwa welche Rollen zur Kapazitaet zaehlen.
     $freiNote = if ($Note) { "<div class='note'><b>Hinweis:</b> $(Esc $Note)</div>" } else { '' }
+    # Aus dem Zwischenspeicher gerechnet: Der Leser soll sehen, wie alt die Daten sind
+    $standTxt = if ($script:CacheStand) { " &nbsp;|&nbsp; Daten vom $($script:CacheStand.ToString('dd.MM.yyyy HH:mm', $deDE))" } else { '' }
     $html = @"
 <!DOCTYPE html>
 <html lang="de">
@@ -2655,7 +2717,7 @@ if ($wantCompare) {
 <div class="wrap wide">
   <header class="hero">
     <h1>$berichtName</h1>
-    <div class="meta">$namenTxt &nbsp;|&nbsp; Projekt: <b>$($projLabel)</b> &nbsp;|&nbsp; Zeitraum: <b>$periodTxt</b> ($Months Monate) &nbsp;|&nbsp; erstellt am $genDate</div>
+    <div class="meta">$namenTxt &nbsp;|&nbsp; Projekt: <b>$($projLabel)</b> &nbsp;|&nbsp; Zeitraum: <b>$periodTxt</b> ($Months Monate) &nbsp;|&nbsp; erstellt am $genDate$standTxt</div>
   </header>
   $demoNote
   $freiNote
@@ -2674,6 +2736,7 @@ if ($wantCompare) {
     Write-Host ""
     Write-Host "Fertig! $berichtName gespeichert:" -ForegroundColor Green
     Write-Host "  $OutFile" -ForegroundColor White
+    if ($script:CacheStand) { Write-Host "  Daten aus dem Zwischenspeicher, Stand $($script:CacheStand.ToString('dd.MM.yyyy HH:mm')) - frisch laden mit -RefreshCache" -ForegroundColor DarkGray }
     Write-Host ""
     Write-Host "Uebersicht:" -ForegroundColor Cyan
     $spalte1 = if ($wantTeams) { 'Team' } else { 'Entwickler' }
