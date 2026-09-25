@@ -208,7 +208,7 @@ Zeile.
 | **Sprintarbeit Nicht-Gezählter** | Anteil der Stunden in den Teamsprints, die Personen außerhalb der Kapazität gebucht haben | Macht sichtbar, was Product Owner, Consultants oder andere Teams beitragen. |
 | **Umgesetzte User Storys und Fehler** | im Zeitraum geschlossen, zugeordnet der Person mit der längsten Zeit im Zustand „Aktiv" – ohne QS (`-QaRolePattern`), weil die QS Vorgänge oft zuletzt hält; Typen über `-DeliveryTypes` | Lieferung unabhängig von gebuchten Stunden: zählt auch Arbeit direkt am Vorgang ohne Unteraufgaben. |
 | **QS-Abnahmen** | geschlossene User Storys und Fehler, an denen die QS des Teams beteiligt war, davon für andere Teams; ohne QS-Rolle (`-QaRolePattern`) ein Strich | Macht Abnahmearbeit sichtbar, die sonst in keiner Kennzahl steckt. |
-| **Git-Commits** | Commits in den Git-Repositories der Projekte aus `-GitProjects`, über alle aktuellen Zweige, nach Autordatum; ohne aus TFVC portierte Changesets (git-tfs) und ohne Merges mit Git-Standardtext; zugeordnet über den Kontonamen in der E-Mail, ersatzweise den Namen | Code-Arbeit außerhalb von TFVC – ohne die Zeile wirken Teams, die in Git arbeiten, inaktiv. |
+| **Git-Commits** | Commits in den Git-Repositories der Projekte aus `-GitProjects` (`'*'` = alle), über alle aktuellen Zweige, nach Autordatum; ohne aus TFVC portierte Changesets (git-tfs) und ohne Merges mit Git-Standardtext; zugeordnet über den Kontonamen in der E-Mail, ersatzweise den Namen | Code-Arbeit außerhalb von TFVC – ohne die Zeile wirken Teams, die in Git arbeiten, inaktiv. |
 | **Wiedereröffnete Aufgaben** | erledigte Aufgaben, die im Zeitraum aus „erledigt" zurück in Arbeit gingen | Qualitätssignal – mit Vorbehalt, wenn Nacharbeit als neuer Fehler angelegt wird. |
 | **Offene Aufgaben, Medianalter** | heute offen und im Zeitraum bearbeitet; Alter seit Anlage | Wie lange Aufgaben offen mitlaufen. Unberührte Altbestände (etwa Hunderte offene Aufgaben aus einem Testprojekt von 2009) bleiben bewusst außen vor. |
 | **Datenpflege** | Anteil erledigter Aufgaben mit Buchung, mit Schätzung, mit Aktivität | Lücken drücken die Leistungswerte, ohne dass weniger gearbeitet wurde. Gelb unter 50 %. |
@@ -235,7 +235,10 @@ Projekts (`classificationnodes/iterations`, Start- und Enddatum je Sprint).
 Server je gesehen hat – auch gelöschte Zweige und Rebase-Kopien, rund das Dreifache. Das Skript
 holt deshalb je Repository den Standardzweig und für jeden Zweig mit eigenen Commits
 (`stats/branches`) nur die Commits, die nicht im Standardzweig sind (`commitsbatch` mit
-`compareVersion`). Richtwert: gut 200 Zweige in rund zwei Minuten. Aus TFVC portierte Changesets
+`compareVersion`). Richtwert: gut 200 Zweige in rund zwei Minuten. Mit `'*'` kommen alle
+Repositories der Collection dazu; eines, in dem im Zeitraum kein Zweig geändert wurde, kostet nur die
+Zweigstatistik (383 Repositories, davon 74 aktiv: rund neun Minuten). Forks teilen die Historie mit
+ihrem Original – die Commit-Id entdoppelt sie. Aus TFVC portierte Changesets
 erkennt es am TFVC-Pfad am Textanfang (`[$/…]`) – die `git-tfs-id` am Textende kürzt die Liste weg.
 
 ## Parameter (Auswahl)
@@ -260,7 +263,7 @@ erkennt es am TFVC-Pfad am Textanfang (`[$/…]`) – die `git-tfs-id` am Texten
 | `-WorkDaysPerYear` | Arbeitstage je Jahr nach Urlaub und Feiertagen (Grundlage der Abdeckung) | `223` |
 | `-DeliveryTypes` | Vorgangsarten, die als Lieferung gezählt werden (mit `-WithHistory`) | `'User Story','Fehler'` |
 | `-QaRolePattern` | Rolle der Qualitätssicherung: gilt nicht als Umsetzer, zählt als QS-Abnahme | `'Qualit\|\bQS\b\|Tester'` |
-| `-GitProjects` | Projekte, deren Git-Repositories als Zeile „Git-Commits" zählen (Vergleichsmodus) | – (keine Git-Zeile) |
+| `-GitProjects` | Projekte, deren Git-Repositories als Zeile „Git-Commits" zählen (Vergleichsmodus); `'*'` für alle Projekte der Collection | – (keine Git-Zeile) |
 | `-BookedType` | Vorgangsart, auf die Zeit gebucht wird (siehe unten) | `Aufgabe` |
 | `-AllTypes` | schaltet den Typfilter ab – zählt alle Vorgangsarten | aus |
 | `-SkipCertCheck` | ignoriert Zertifikatsfehler (selbstsigniertes HTTPS) | aus |

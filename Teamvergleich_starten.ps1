@@ -60,7 +60,8 @@ $params = @{
 foreach ($feld in 'ApiVersion', 'FteHours', 'Months') {
     if ($null -ne $cfg.$feld -and "$($cfg.$feld)" -ne '') { $params[$feld] = $cfg.$feld }
 }
-# Git-Repositories dieser Projekte zaehlen als eigene Zeile "Git-Commits" (rund zwei Minuten mehr)
+# Git-Repositories dieser Projekte zaehlen als eigene Zeile "Git-Commits"; "*" = alle Projekte
+# (ein Projekt wie eEvolution Web rund zwei Minuten mehr, alle Projekte rund neun)
 $gitProjekte = @(@($cfg.GitProjects) | Where-Object { $_ } | ForEach-Object { [string]$_ })
 if ($gitProjekte.Count) { $params['GitProjects'] = $gitProjekte }
 & (Join-Path $PSScriptRoot 'TfsPersonalReport.ps1') @params
