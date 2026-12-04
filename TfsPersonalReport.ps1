@@ -361,6 +361,22 @@ function Get-QuarterList {
 # TFS REST-Aufruf
 # ---------------------------------------------------------------------------
 
+function Set-NtlmBeforeNegotiate {
+    <#
+      Windows-Anmeldung lieber per NTLM als per Negotiate. Mit Negotiate versucht Windows erst Kerberos,
+      und ist der Domaenencontroller nicht erreichbar (etwa ohne VPN), wartet der erste Aufruf je Prozess
+      rund 45 s; mit NTLM dauert er unter 1 s (gemessen 3.12.2026). .NET nimmt das erste angemeldete
+      Verfahren, das der Server anbietet. Negotiate rueckt deshalb ans Ende: Bietet der Server NTLM an,
+      gilt das, sonst weiter Negotiate. Gilt fuer den ganzen Prozess; ein zweiter Aufruf aendert nichts.
+    #>
+    $module = @([System.Net.AuthenticationManager]::RegisteredModules | ForEach-Object { $_ })
+    $negotiate = $module | Where-Object { $_.AuthenticationType -eq 'Negotiate' }
+    if ($negotiate -and $module[-1].AuthenticationType -ne 'Negotiate') {
+        [System.Net.AuthenticationManager]::Unregister($negotiate)
+        [System.Net.AuthenticationManager]::Register($negotiate)
+    }
+}
+
 function Invoke-Tfs {
     param(
         [string]$Url,
@@ -389,7 +405,10 @@ function Invoke-Tfs {
         ContentType = 'application/json'
         ErrorAction = 'Stop'
     }
-    if (-not $Pat -and -not $Credential) { $params['UseDefaultCredentials'] = $true }
+    if (-not $Pat -and -not $Credential) {
+        $params['UseDefaultCredentials'] = $true
+        Set-NtlmBeforeNegotiate
+    }
     if ($Body) {
         # PS 5.1 sendet einen String-Body nicht als UTF-8. Ein Umlaut in der WIQL - etwa ein
         # Anzeigename mit echtem ue - quittiert der Server dann mit 400 Bad Request.
