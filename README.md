@@ -336,7 +336,11 @@ Richtung auf.
 
 ## Authentifizierung
 
-- **Integriert (Standard):** angemeldeter Windows-Benutzer (NTLM/Kerberos).
+- **Integriert (Standard):** angemeldeter Windows-Benutzer, per NTLM, wenn der Server es
+  anbietet, sonst per Negotiate (Kerberos). `Invoke-Tfs` reiht dafür Negotiate hinter NTLM ein
+  (`Set-NtlmBeforeNegotiate`): Ist der Domänencontroller nicht erreichbar, etwa ohne VPN,
+  wartete sonst der erste Aufruf je Prozess rund 45 s auf Kerberos. Das gilt für den ganzen
+  PowerShell-Prozess, in einer Shell mit punktgeladenem Skript also auch für andere Webaufrufe.
 - **Personal Access Token:** `-Pat "<token>"` (TFS 2017+).
 - **Basic (Benutzer:Passwort):** `-Credential (Get-Credential)` – nötig, wenn der
   Server nur `Basic` anbietet (z. B. extern erreichbare Server ohne NTLM).
